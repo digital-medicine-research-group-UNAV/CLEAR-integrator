@@ -1230,49 +1230,49 @@ def parse_args() -> argparse.Namespace:
         "--config-file",
         type=Path,
         required=True,
-        help="Ruta al archivo JSON de configuración de experimentos.",
+        help="Path to the experiment JSON config.",
     )
     parser.add_argument(
         "--experiment-name",
         type=str,
         required=False,
         default="all",
-        help="Nombre del experimento a ejecutar (debe ser una clave en el JSON).",
+        help="Experiment to run (a key of the JSON).",
     )
     parser.add_argument(
         "--overwrite",
         action="store_true",
-        help="Borra explícitamente el directorio de salida del experimento antes de ejecutar.",
+        help="Delete the experiment output folder before running.",
     )
     parser.add_argument(
         "--resume",
         action="store_true",
-        help="Reutiliza embeddings/checkpoints ya existentes cuando tengan la forma esperada.",
+        help="Reuse saved embeddings/checkpoints with the expected shape.",
     )
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Muestra el plan de ejecución sin cargar datos ni entrenar modelos.",
+        help="Print the plan without loading data or training models.",
     )
     parser.add_argument(
         "--use-preprocess-cache",
         action="store_true",
-        help="Activa cache de AnnData ya filtrado/HVG/log-normalizado.",
+        help="Use the cache of the filtered, HVG and log-normalized AnnData.",
     )
     parser.add_argument(
         "--skip-umap",
         action="store_true",
-        help="No calcula UMAPs ni figuras UMAP.",
+        help="Skip UMAPs and UMAP figures.",
     )
     parser.add_argument(
         "--skip-metrics",
         action="store_true",
-        help="No calcula métricas de integración.",
+        help="Skip integration metrics.",
     )
     parser.add_argument(
         "--skip-full-h5ad",
         action="store_true",
-        help="No exporta el .h5ad combinado final.",
+        help="Skip the combined .h5ad export.",
     )
     parser.add_argument(
         "--metrics-neighbors-backend",
@@ -1351,10 +1351,10 @@ def save_embeddings_to_adata(
         X = np.asarray(X)
         if X.shape[0] != ad.n_obs:
             raise ValueError(
-                f"[{method}] filas del embedding ({X.shape[0]}) != n_obs ({ad.n_obs})"
+                f"[{method}] embedding rows ({X.shape[0]}) != n_obs ({ad.n_obs})"
             )
         if not np.issubdtype(X.dtype, np.number):
-            raise TypeError(f"[{method}] dtype no numérico: {X.dtype}")
+            raise TypeError(f"[{method}] non-numeric dtype: {X.dtype}")
         if np.any(~np.isfinite(X)):
             raise ValueError(f"[{method}] contiene NaN/Inf")
 

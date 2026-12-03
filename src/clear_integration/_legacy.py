@@ -192,7 +192,7 @@ def plot_training_curves(model, plots_dir=plots_dir, highlight_epoch: int = 21, 
       - training_history.csv: full history
     """
     if not hasattr(model, "history") or len(model.history) == 0:
-        _vprint(verbose, 1, "No hay histórico en model.history; ¿ejecutaste el entrenamiento?")
+        _vprint(verbose, 1, "No history in model.history; was the model trained?")
         return
 
     hist = pd.DataFrame(model.history).sort_values("epoch").reset_index(drop=True)
@@ -212,7 +212,7 @@ def plot_training_curves(model, plots_dir=plots_dir, highlight_epoch: int = 21, 
             y_val = np.maximum(np.where(np.isfinite(y_val), y_val, np.nan), eps)
             ax.plot(hist["epoch"], y_val, linestyle="--", label="Val total loss", linewidth=2)
 
-    ax.axvline(highlight_epoch, color="red", linestyle=":", linewidth=1.8, label=f"Nueva loss (época {highlight_epoch})")
+    ax.axvline(highlight_epoch, color="red", linestyle=":", linewidth=1.8, label=f"New loss (epoch {highlight_epoch})")
 
     ax.set_yscale("log")
     ax.set_xlabel("Epoch"); ax.set_ylabel("Loss (log)")
@@ -234,7 +234,7 @@ def plot_training_curves(model, plots_dir=plots_dir, highlight_epoch: int = 21, 
     for c in sorted(cov_cols):
         ax.plot(hist["epoch"], hist[c], alpha=0.6, label=c.replace("coverage_", "cov_"))
 
-    ax.axvline(highlight_epoch, color="red", linestyle=":", linewidth=1.8, label=f"Nueva loss (época {highlight_epoch})")
+    ax.axvline(highlight_epoch, color="red", linestyle=":", linewidth=1.8, label=f"New loss (epoch {highlight_epoch})")
 
     ax.set_xlabel("Epochs"); ax.set_ylabel("Empirical coverage")
     ax.set_ylim(0, 1)
@@ -245,7 +245,7 @@ def plot_training_curves(model, plots_dir=plots_dir, highlight_epoch: int = 21, 
     fig.savefig(os.path.join(plots_dir, "training_curves_coverage.png"), dpi=150)
     plt.close(fig)
 
-    _vprint(verbose, 1, f"Histórico guardado en {csv_path}")
+    _vprint(verbose, 1, f"History saved to {csv_path}")
 
 
 
@@ -262,12 +262,12 @@ def plot_conftr_diagnostics(model, plots_dir=plots_dir):
     import matplotlib.pyplot as plt
 
     if not hasattr(model, "history") or len(model.history) == 0:
-        print("No hay histórico en model.history; no se pueden pintar diagnósticos ConfTr.")
+        print("No history in model.history; cannot plot ConfTr diagnostics.")
         return
 
     hist = pd.DataFrame(model.history).sort_values("epoch").reset_index(drop=True)
     if "epoch" not in hist.columns:
-        print("El histórico no contiene la columna 'epoch'; no se pueden pintar diagnósticos ConfTr.")
+        print("History has no 'epoch' column; cannot plot ConfTr diagnostics.")
         return
 
     os.makedirs(plots_dir, exist_ok=True)
@@ -302,7 +302,7 @@ def plot_conftr_diagnostics(model, plots_dir=plots_dir):
         fig.savefig(os.path.join(plots_dir, "conftr_inclusion_curves.png"), dpi=150)
         plt.close(fig)
     else:
-        print("No hay columnas de true_incl/other_incl en model.history.")
+        print("No true_incl/other_incl columns in model.history.")
 
     extra_pairs = [
         ("train_coverage_gap", "Train coverage_gap", "-"),
@@ -345,7 +345,7 @@ def plot_conftr_diagnostics(model, plots_dir=plots_dir):
             valid_metric_names.append(name)
 
     if not valid_metric_names:
-        print("No hay métricas ConfTr adicionales en model.history.")
+        print("No other ConfTr metrics in model.history.")
         return
 
     ncols = 3
@@ -389,7 +389,7 @@ def plot_conftr_diagnostics(model, plots_dir=plots_dir):
     fig.tight_layout()
     fig.savefig(os.path.join(plots_dir, "conftr_diagnostics_subplots.png"), dpi=150)
     plt.close(fig)
-    print(f"Diagnósticos ConfTr guardados en {plots_dir}")
+    print(f"ConfTr diagnostics saved to {plots_dir}")
 
 
 
