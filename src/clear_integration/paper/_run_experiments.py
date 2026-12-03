@@ -128,11 +128,11 @@ class IntegrationConfig:
     
 
     # Evaluation metrics
-    metrics_k: int = 30                 # vecinos kNN para métricas locales (LISI/kBET/ASW)
-    metrics_compute: bool = True        # calcula métricas al final
+    metrics_k: int = 30                 # kNN neighbours for local metrics (LISI/kBET/ASW)
+    metrics_compute: bool = True        # compute metrics at the end
     metrics_compute_scib: bool = True
     metrics_compute_logreg: bool = True
-    metrics_compute_pcr: bool = True    # calcula PCR (requiere una representación "pre")
+    metrics_compute_pcr: bool = True    # compute PCR (needs a "pre" representation)
     metrics_isolated_labels: bool = True
     metrics_neighbors_backend: str = "jax"  # "jax" or "pynndescent"
     metrics_output_csv: str = "integration_metrics.csv"
@@ -393,13 +393,9 @@ def load_and_prepare_data_cached(config: IntegrationConfig) -> sc.AnnData:
 
 
 def _as_scalar(x) -> float:
-    """
-    Convierte x (float/int/ndarray/list/tuple/dict anidado) en un float escalar
-    tomando la media (nanmean) de todos los valores numéricos contenidos.
-    Si no hay ningún número, devuelve NaN.
-    """
+    """Mean (nanmean) of all numbers in x (scalar, array, list, tuple or nested dict). NaN if none."""
     def _iter_nums(v):
-        # Escalar numérico (numpy o python)
+        # numeric scalar (numpy or python)
         if isinstance(v, numbers.Number) or (isinstance(v, np.ndarray) and v.ndim == 0 and np.issubdtype(v.dtype, np.number)):
             yield float(v)
             return
@@ -410,24 +406,24 @@ def _as_scalar(x) -> float:
                 for y in v.ravel():
                     yield float(y)
             else:
-                # dtype no numérico → ignorar
+                # non-numeric dtype -> skip
                 return
-        # mapping (dict-like): recorrer valores
+        # mapping: iterate over values
         elif isinstance(v, Mapping):
             for y in v.values():
                 yield from _iter_nums(y)
-        # secuencias (lista/tupla), pero no tratar str/bytes como secuencia numérica
+        # list/tuple, but not str/bytes
         elif isinstance(v, Sequence) and not isinstance(v, (str, bytes, bytearray)):
             for y in v:
                 yield from _iter_nums(y)
-        # cualquier otro tipo: ignorar
+        # any other type: skip
 
     vals = list(_iter_nums(x))
     return float(np.nan) if len(vals) == 0 else float(np.nanmean(vals))
 
 
 def _onehot_float32(vec) -> np.ndarray:
-    """One-hot (float32) para covariables categóricas."""
+    """One-hot (float32) for categorical covariates."""
     return pd.get_dummies(pd.Series(vec), drop_first=False, dtype=np.float32).to_numpy()
 
 def set_global_seeds(seed: int) -> None:
@@ -1002,7 +998,7 @@ def export_results(
     if umap_figures:
         output_adata.uns["integration_umap_figures"] = dict(umap_figures)
 
-    # métricas en .uns
+    # metrics in .uns
     if metrics is not None:
         output_adata.uns["integration_metrics"] = _metrics_df_to_uns_dict(metrics)
 
@@ -1021,12 +1017,9 @@ def export_results(
 
 
 def get_pre_integration_representation(adata: sc.AnnData, config: IntegrationConfig) -> np.ndarray:
-    """
-    Construye una representación PRE-integración (PCA sobre la capa log-normalizada)
-    para comparar con los embeddings integrados mediante PCR.
-    """
+    """PCA of the log-normalized layer, as pre-integration representation for PCR."""
     ad = adata.copy()
-    # capa log-normalizada de load_and_prepare_data
+    # log-normalized layer from load_and_prepare_data
     ad.X = ad.layers[config.lognorm_layer].astype(np.float32, copy=True)
     sc.pp.pca(ad, n_comps=config.pca_components, svd_solver="arpack")
     return ad.obsm["X_pca"][:, : config.pca_components].astype(np.float32)
@@ -1042,10 +1035,7 @@ def compute_integration_metrics(
     ct_array: np.ndarray,
     ref_to_targets_idx: Dict[int, List[int]]
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """
-    Calcula métricas scIB/scib-metrics para cada embedding en 'embeddings'.
-    Devuelve un DataFrame indexado por método y guarda un CSV con los resultados.
-    """
+    """scIB metrics and coverage for each embedding. Returns (metrics, coverage) and saves a CSV."""
 
     batches_codes = b_array.astype(int)
     labels_codes = ct_array.astype(int)
@@ -1057,7 +1047,7 @@ def compute_integration_metrics(
     # coverage only on test cells
     val_idx = np.asarray(test_indices, dtype=int) if test_indices is not None else None
     
-    # PRE: representación previa a la integración (para PCR), si procede
+    # pre-integration representation for PCR
     pre_rep = None
     if config.metrics_compute_pcr:
         pre_rep = get_pre_integration_representation(base_adata, config)
@@ -1112,7 +1102,7 @@ def compute_integration_metrics(
         row["logreg_avg_size"] = np.nan
         if config.metrics_compute_logreg and cal_indices is not None and train_idx is not None and val_idx is not None:
             try:
-                # Comprobación básica de rangos
+                # basic range check
 
                 target_coverage = [0.90, 0.80, 0.70, 0.60, 0.50, 0.40, 0.30, 0.20, 0.10]
                 alpha_list = [1.0 - c for c in target_coverage]
@@ -1159,31 +1149,31 @@ def compute_integration_metrics(
 
 
         # 5) PCR (batch variance reduction PRE vs POST)
-        row["PCR"] = np.nan  # valor por defecto si no aplica o falla
+        row["PCR"] = np.nan  # default if not applicable or failed
         if pre_rep is not None and config.metrics_compute_pcr:
             try:
                
 
-                # Asegura tipos numéricos
+                # numeric types
                 X_pre  = np.asarray(pre_rep, dtype=np.float32)
                 X_post = np.asarray(X,        dtype=np.float32)
 
-                # Vector 1D de códigos de batch (categoría -> int)
+                # 1D batch codes (category -> int)
                 batch_codes = pd.Categorical(batches).codes.astype(np.int32)
 
-                # Filtra posibles -1 (NaN) en batch
+                # drop -1 (NaN) batch codes
                 valid = batch_codes >= 0
                 X_pre_sub  = X_pre[valid]
                 X_post_sub = X_post[valid]
                 cov_sub    = batch_codes[valid]
 
-                # Si solo queda un batch, PCR no tiene sentido
+                # PCR needs more than one batch
                 if pd.Series(cov_sub).nunique(dropna=True) > 1:
                     pcr_val = pcr_comparison(
                         X_pre_sub,
                         X_post_sub,
-                        covariate=cov_sub,   # vector 1D
-                        categorical=True,    # que scib-metrics haga el one-hot
+                        covariate=cov_sub,   # 1D vector
+                        categorical=True,    # scib-metrics does the one-hot
                         scale=True,
                     )
                     row["PCR"] = _as_scalar(pcr_val)
@@ -1196,7 +1186,7 @@ def compute_integration_metrics(
     df = pd.DataFrame(rows).set_index("method").sort_index()
     coverage_df = pd.DataFrame(coverage_rows)
 
-    # Guarda CSV con resultados
+    # save results CSV
     csv_path = Path(config.output_dir) / config.metrics_output_csv
     df.to_csv(csv_path, float_format="%.6f")
     logging.info("Saved metrics table to %s", csv_path)
@@ -1337,22 +1327,21 @@ def save_embeddings_to_adata(
     embeddings: dict[str, np.ndarray],
     out_path: str | Path,
     *,
-    prefix: str = "X_",           # nombre en .obsm => X_<método>
-    float_dtype = np.float32,     # reduce tamaño de archivo
-    umaps: dict[str, np.ndarray] | None = None,  # opcional: UMAPs por método
+    prefix: str = "X_",           # .obsm key: X_<method>
+    float_dtype = np.float32,     # smaller file
+    umaps: dict[str, np.ndarray] | None = None,  # optional UMAPs per method
 ) -> Path:
     """
-    Inserta cada embedding en adata.obsm[f'{prefix}{method}'] y guarda un .h5ad.
+    Add each embedding to adata.obsm[f'{prefix}{method}'] and save an .h5ad.
 
     Parameters
     ----------
-    adata : AnnData base (no se modifica in-place; se copia para guardar)
+    adata : base AnnData (copied, not modified)
     embeddings : dict {method -> (n_cells, d)}
-    out_path : ruta del .h5ad de salida
-    prefix : prefijo para las claves en .obsm (por defecto "X_")
-    float_dtype : dtype al guardar las matrices (p.ej. np.float32)
-    umaps : opcional dict {method -> (n_cells, 2)} para guardar proyecciones UMAP
-            como .obsm[f'X_umap_{method}']
+    out_path : output .h5ad path
+    prefix : .obsm key prefix (default "X_")
+    float_dtype : dtype of the saved matrices (e.g. np.float32)
+    umaps : optional dict {method -> (n_cells, 2)}, saved as .obsm[f'X_umap_{method}']
     """
     out_path = Path(out_path)
     ad = adata.copy()
@@ -1373,17 +1362,17 @@ def save_embeddings_to_adata(
         ad.obsm[key] = X.astype(float_dtype, copy=False)
         saved.append(key)
 
-        # UMAP opcional
+        # optional UMAP
         if umaps is not None and method in umaps:
             U = np.asarray(umaps[method])
             if U.shape[0] != ad.n_obs or U.shape[1] != 2:
                 raise ValueError(f"[{method}] UMAP debe ser (n_cells, 2); got {U.shape}")
             ad.obsm[f"X_umap_{method}"] = U.astype(float_dtype, copy=False)
 
-    # Metadatos mínimos para saber qué se guardó
+    # minimal metadata
     ad.uns.setdefault("saved_embeddings", saved)
 
-    # Guardar comprimido
+    # save compressed
     ad.write(out_path, compression="gzip")
     return out_path
 

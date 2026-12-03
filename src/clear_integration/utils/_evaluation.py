@@ -73,10 +73,10 @@ def evaluate_latent_logreg(
         thresholds = 1.0 - q_hats
 
         mask = eval_probs[None, :, :] >= thresholds[:, None, None]   # (n_alpha, n_eval, n_classes)
-        set_sizes_all_alphas = mask.sum(axis=2)                      # sumamos sobre clases → (n_alpha, n_eval)
+        set_sizes_all_alphas = mask.sum(axis=2)                      # sum over classes -> (n_alpha, n_eval)
         size_list = set_sizes_all_alphas.mean(axis=1) 
 
-        # Calcular la cobertura para todos los alfas de una vez
+        # coverage for all alphas at once
         # unseen label -> not covered
         eval_true_probs = _true_class_probs(eval_probs, clf.classes_, cell_labels[eval_subset], unseen_value=np.nan)
         n_eval_unseen = int(np.isnan(eval_true_probs).sum())
@@ -119,7 +119,7 @@ def evaluate_latent_logreg(
         return covgap, details
 
     
-    # : train only on reference batch → validate on remaining batches
+    # train on the reference batch, evaluate on the other batches
     task_covgaps = []
     coverage_details = []
     for idx,(reference_batch_idx, target_batch_idx_list) in enumerate(ref_to_targets_idx.items()):

@@ -186,10 +186,10 @@ def save_latent_umap(latent_np: np.ndarray, title_suffix: str, filename: str) ->
 
 def plot_training_curves(model, plots_dir=plots_dir, highlight_epoch: int = 21, verbose: int | bool = 2):
     """
-    Genera:
-      - training_curves_losses.png: SOLO total train/val, eje Y log, vline en highlight_epoch
-      - training_curves_coverage.png: cobertura (global y por clase) + y=0.9 + vline en highlight_epoch
-      - training_history.csv: histórico completo
+    Writes:
+      - training_curves_losses.png: total train/val loss, log y-axis, vline at highlight_epoch
+      - training_curves_coverage.png: coverage (overall and per class), y=0.9, vline at highlight_epoch
+      - training_history.csv: full history
     """
     if not hasattr(model, "history") or len(model.history) == 0:
         _vprint(verbose, 1, "No hay histórico en model.history; ¿ejecutaste el entrenamiento?")
@@ -251,9 +251,9 @@ def plot_training_curves(model, plots_dir=plots_dir, highlight_epoch: int = 21, 
 
 def plot_conftr_diagnostics(model, plots_dir=plots_dir):
     """
-    Genera:
-      - conftr_inclusion_curves.png: true_incl y other_incl para train/val.
-      - conftr_diagnostics_subplots.png: resto de métricas ConfTr en subgráficas.
+    Writes:
+      - conftr_inclusion_curves.png: true_incl and other_incl for train/val
+      - conftr_diagnostics_subplots.png: the other ConfTr metrics
     """
     import math
     import os
