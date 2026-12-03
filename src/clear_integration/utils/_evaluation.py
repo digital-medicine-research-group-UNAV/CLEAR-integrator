@@ -61,31 +61,6 @@ def evaluate_latent_logreg(
 
         eval_probs = clf.predict_proba(latent_np[eval_subset])
 
-        """ 
-        cov_list = []
-        size_list = []
-        for alpha in alpha_list:
-
-            q_hat = compute_q_hat(cal_scores, alpha)
-            threshold = 1.0 - q_hat
-            
-            try:
-                contains_true = eval_probs[np.arange(eval_subset.size), eval_true_cols] >= threshold
-            except IndexError as e:
-                print(e)
-                print("IndexError in evaluating conformal sets. Check class labels and predictions. Probably some cell-type missing not in the reference batch.")
-                exit(1)
-
-
-            set_sizes = (eval_probs >= threshold).sum(axis=1)
-
-            coverage = float(contains_true.mean())
-            avg_size = float(set_sizes.mean())
-
-            cov_list.append(coverage)
-            size_list.append(avg_size)
-        """
-        
         n_cal = cal_scores.size
         if n_cal == 0:
             q_hats = np.ones_like(alpha_list)

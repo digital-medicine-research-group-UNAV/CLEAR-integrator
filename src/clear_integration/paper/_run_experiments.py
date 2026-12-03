@@ -31,8 +31,6 @@ from anndata.abc import CSRDataset, CSCDataset
 os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
 # reduce GPU memory fragmentation
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
-#os.environ.setdefault("JAX_PLATFORMS", "cpu")
-#os.environ.setdefault("JAX_PLATFORM_NAME", "cpu")
 
 import numpy as np
 import pandas as pd
@@ -75,30 +73,25 @@ class IntegrationConfig:
     """Runtime configuration for the integration comparison."""
     
     description: str = "Batch integration experiment"
-    data_path: Path = None #Path(__file__).resolve().parents[2] / "data" / "diabetic-kidney-disease_processed.h5ad"
-    output_dir: Path = None#Path(__file__).resolve().parent / "embeddings"
+    data_path: Path = None
+    output_dir: Path = None
     subset_max_cells: Optional[int] = 0
-    methods: tuple[str, ...] = None #("scanvi", "combat", "scanorama", "scvi", "harmony", "conftr")
+    methods: tuple[str, ...] = None
     seed: int = 123
     n_repetitions: int = 1
     hyperparams: Dict[str, Any] = field(default_factory=dict)
     min_cells_per_type: int = 300
     min_ref_cells_per_type: int = 10
     n_top_genes: int = 4000
-    cell_type_col: str = None #"cell_type"
+    cell_type_col: str = None
     reference_dictionary: Dict[str, List[str]] = field(default_factory=dict)
-    #reference_dictionary: Dict[str, List[str]] =field(default_factory=lambda:  {"healthy_6": ["control_1", "control_2", "control_3", "healthy_4", "healthy_5", 'diabetic_2', 'diabetic_3','diabetic_4', 'diabetic_5']})  #field(default_factory=lambda: {"10x 5' v1": ["10x 3' v3"]})
-    batch_key: str = "batch" #"assay" #"batch"
+    batch_key: str = "batch"
     counts_layer: str = "counts"
     lognorm_layer: str = "lognorm_gaussian"
  
     ref_batch: str = field(init=False)
     batches: List[str] = field(init=False)
 
-    #ref_batch: str = next(iter(reference_dictionary))
-    #batches: list = reference_dictionary[ref_batch]
-    #batches_filter: #Optional[Iterable[str]] = field(default_factory=lambda:batches) #["10X", "snATAC"]
-    
     beta : float = None
     epochs_CG_start : int = None
     conf_T_init : float = None
@@ -154,8 +147,6 @@ class IntegrationConfig:
         self.output_dir.mkdir(parents=True, exist_ok=True)
         if self.preprocess_cache_dir is not None:
             self.preprocess_cache_dir = Path(self.preprocess_cache_dir).expanduser()
-    #    if self.batches_filter is not None:
-    #        self.batches_filter = tuple(sorted(self.batches_filter))
         self.methods = tuple(self.methods)
         self.ref_batch = next(iter(self.reference_dictionary))
         self.batches = self.reference_dictionary[self.ref_batch] + [self.ref_batch]
@@ -565,8 +556,6 @@ def load_and_prepare_data(config: IntegrationConfig) -> sc.AnnData:
     adata.layers[config.lognorm_layer] = temp.X.astype(np.float32, copy=True)
     adata.X = adata.layers[config.lognorm_layer].astype(np.float32, copy=True)
 
-    #logging.info(    "Dataset ready: %d cells × %d features | batches=%s",    adata.n_obs,    adata.n_vars,    ", ".join(adata.obs[config.batch_key].cat.categories))
-
     return adata
 
 
@@ -746,7 +735,7 @@ def run_conftr(adata: sc.AnnData, config: IntegrationConfig) -> np.ndarray:
     train_cvae_epochs_default = 350
     train_cvae_lr_default = 5e-4
     train_cvae_kl_anneal_epochs_default = 1
-    train_cvae_batch_size_default = config.conftr_batch_size or config.batch_size #512
+    train_cvae_batch_size_default = config.conftr_batch_size or config.batch_size
     calibration_fraction_default = 0.35  # Set >0 to hold out a calibration set (e.g., 0.4)
     build_data_val_fraction_default = 0.2
 
@@ -768,14 +757,6 @@ def run_conftr(adata: sc.AnnData, config: IntegrationConfig) -> np.ndarray:
 
     cell_types = adata.obs[config.cell_type_col].astype(str).unique().tolist() #list of cell types
     
-    #target_coverage = [0.90,0.80, 0.70]
-    #alpha_list = [0.1, 0.2] #[1.0 - c for c in target_coverage]
-
-
-    #print("batches:", config.batches)
-    #print("batch_key:", config.batch_key)
-    #print("len batches:", len(config.batches))
-
     model, counts_tensor = integrador.train_cvae_on_counts(
             model_matrix,
             df_obs=adata.obs,
@@ -790,10 +771,6 @@ def run_conftr(adata: sc.AnnData, config: IntegrationConfig) -> np.ndarray:
             conf_T_max_decay = config.conf_T_max_decay,
             lambda_size  = config.lambda_size,
             gamma_tau_align = config.gamma_tau_align,
-            #alpha_list=[0.1, 0.4, 0.7],
-            #alpha_objective="mean_max",
-            #coverage_gap_target=0.01,
-            #alpha_max_weight = 0.1
         )  
 
     if config.conftr_diagnostics:
@@ -1152,7 +1129,6 @@ def compute_integration_metrics(
                     return_details=True,
                 )
 
-                #print(covgap)
                 covgap = logreg_eval["covgap"]
                 row["logreg_covgap"] = _as_scalar(covgap)
                 method_coverage_rows = logreg_eval.get("coverage", [])

@@ -1628,16 +1628,6 @@ def train_cvae(
             else:
                 no_improve_val_true_incl += 1
 
-            #if no_improve_val_true_incl >= true_incl_patience:
-                #model.cover_weight += 1
-            #    no_improve_val_true_incl = 0
-            #    _vprint(
-            #        verbose,
-            #        2,
-            #        f"True inclusion stalled for {true_incl_patience} epochs; "
-            #        f"increasing cover_weight to {model.cover_weight:.2f}"
-            #    )
-
         monitor_cov_stats = val_cov_stats
         monitor_debug = debug_val_conftr
         monitor_source = "validation"
