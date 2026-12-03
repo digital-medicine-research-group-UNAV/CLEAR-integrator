@@ -1,9 +1,5 @@
 #!/usr/bin/env python
-"""Measure one integration method once, alone in a fresh process. Started by paper/run_performance.py.
-
-A fresh process gives each method its own memory high-water marks. The clock covers only the method
-call: data loading and preprocessing are shared by all methods and stay outside.
-"""
+"""Measure one method in a fresh process (called by run_performance.py). Only the method call is timed."""
 from __future__ import annotations
 
 import argparse
@@ -29,7 +25,7 @@ parser.add_argument("--fixed-epochs", type=int, default=40)
 parser.add_argument("--subset-cells", type=int, default=0, help="For smoke tests only.")
 args = parser.parse_args()
 
-# The same CPU budget for every method. It must be set before numpy is imported.
+# same thread limit for all methods; set before importing numpy
 for variable in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
     os.environ[variable] = str(args.threads)
 os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
@@ -51,7 +47,7 @@ from clear_integration.paper._run_experiments import (
     set_global_seeds,
 )
 
-# Arms of the conformal-loss comparison: same data, batch size and fixed number of epochs.
+# CLEAR with and without the conformal loss
 ARMS = {"clear_fixed_epochs": True, "cvae_fixed_epochs": False}
 
 
@@ -63,7 +59,7 @@ def proc_pss(pid: int) -> int:
 
 
 class Sampler(threading.Thread):
-    """Peak memory of the whole process tree, including R, and how busy the machine is."""
+    """Peak memory of the process tree and machine load."""
 
     def __init__(self) -> None:
         super().__init__(daemon=True)
@@ -76,8 +72,7 @@ class Sampler(threading.Thread):
         return [self.process, *self.process.children(recursive=True)]
 
     def _sample_memory(self) -> list[int]:
-        # PSS, not RSS: summing RSS counts pages shared with forked data-loader workers several times,
-        # which would penalize methods that use workers.
+        # PSS: RSS double-counts memory shared with workers
         pids, pss = [], 0
         for proc in self._tree():
             try:
@@ -131,7 +126,7 @@ def main() -> None:
     adata = load_and_prepare_data_cached(config)  # the cache key uses the base seed: same input for all runs
 
     method = args.method
-    # Monitoring that training does not need is off for all CLEAR arms.
+    # no monitoring for CLEAR
     config.conftr_diagnostics = False
     if method in ARMS:
         config.conftr_conformal = ARMS[method]

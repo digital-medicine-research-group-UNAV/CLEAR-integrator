@@ -1,11 +1,5 @@
 #!/usr/bin/env python
-"""Compose the MB integration UMAP panel (Panel D) used in the CLEAR ranking figure.
-
-The panel is rendered directly from the processed AnnData so every method UMAP is
-drawn cleanly at a uniform size with a single shared legend per encoding (batch and
-cell type), instead of tiling pre-rendered PNGs that each carried their own tiny,
-repeated legend.
-"""
+"""UMAP panel of the MB task (panel D of the ranking figure)."""
 
 from __future__ import annotations
 
@@ -176,11 +170,7 @@ def layout_cols(data: PanelData) -> mpl.figure.Figure:
 
 
 def layout_stacked(data: PanelData, per_band: int = 4) -> mpl.figure.Figure:
-    """Methods split into bands; within each band Batch sits over Cell type.
-
-    Fills the panel's slot better than the wide strip, so every UMAP is larger.
-    The shared legends use the free slot of the last band.
-    """
+    """Methods in bands, Batch over Cell type in each band. Legends in the last free slot."""
     methods = data.methods
     bands = [methods[i:i + per_band] for i in range(0, len(methods), per_band)]
     band_gap = 0.45  # extra vertical white space between the two method bands

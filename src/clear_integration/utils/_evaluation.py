@@ -56,7 +56,7 @@ def evaluate_latent_logreg(
         clf.fit(latent_np[train_subset], cell_labels[train_subset])
 
         cal_probs = clf.predict_proba(latent_np[cal_indices])
-        # Unseen label in calibration: p = 0, so the score takes its maximum value (1).
+        # unseen label -> max score
         cal_scores = 1.0 - _true_class_probs(cal_probs, clf.classes_, cell_labels[cal_indices])
 
         eval_probs = clf.predict_proba(latent_np[eval_subset])
@@ -102,7 +102,7 @@ def evaluate_latent_logreg(
         size_list = set_sizes_all_alphas.mean(axis=1) 
 
         # Calcular la cobertura para todos los alfas de una vez
-        # Unseen label in evaluation: NaN compares False, so the cell is never covered.
+        # unseen label -> not covered
         eval_true_probs = _true_class_probs(eval_probs, clf.classes_, cell_labels[eval_subset], unseen_value=np.nan)
         n_eval_unseen = int(np.isnan(eval_true_probs).sum())
         if n_eval_unseen:
@@ -171,7 +171,7 @@ def evaluate_latent_logreg(
         else:
             print("Latent conformal (train ref -> test other) skipped: insufficient samples.")
 
-    # Combine reference tasks with the same objective (previously only the last task was kept).
+    # combine reference tasks
     if not task_covgaps:
         covgap = float("nan")
     elif gap_objective == "max":

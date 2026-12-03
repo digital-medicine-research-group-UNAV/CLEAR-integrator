@@ -1,25 +1,14 @@
 #!/usr/bin/env python
-"""Recompute kBET as scIB defines it on the saved embeddings, without training again.
+"""Compute kBET per cell type (scib_metrics.kbet_per_label) on saved embeddings.
 
-The benchmark stored, as "kBET", the mean of every number that scib_metrics.kbet returns: the acceptance rate,
-the chi-square statistic of each cell and the p-value of each cell. That value is not kBET.
+90-neighbour pynndescent graph, batch and cell type labels. Score = mean acceptance rate over cell types.
+Sweeps have no .h5ad: use --obs-config to rebuild the cells.
 
-For each saved embedding (<run>_<method>_embedding.npy), this script:
-  1. builds a 90-neighbour graph with pynndescent on the CPU (KBET_N_NEIGHBORS, as in _run_experiments.py);
-  2. runs scib_metrics.kbet_per_label with the batch key of the task and the cell type as label.
-The score is the mean over cell types of the kBET acceptance rate: higher is better. kbet_per_label skips cell
-types with fewer than 10 cells or a single batch, and gives 0 to cell types split into too many small components.
-
-Cell order. Benchmark runs: batch and cell type come from the .h5ad exported with the embeddings, whose rows are
-the rows of the .npy. Hyperparameter sweeps have no .h5ad: --obs-config rebuilds the cells with
-load_and_prepare_data, and --check-old compares the old kBET value of one embedding to the stored one.
-
-Outputs, in each experiment folder:
-  kbet_per_label/<run>_<method>.json       score, cell counts and time of one embedding
-  kbet_per_label/<run>_<method>_labels.csv score of each cell type
-  kbet_per_label_all_repetitions.csv       one row per run and method
-  kbet_per_label_summary.csv               mean, std and count over repetitions, per variant and method
-The metrics_summary_*.csv files of the benchmark are not modified.
+Outputs in each experiment folder:
+  kbet_per_label/<run>_<method>.json
+  kbet_per_label/<run>_<method>_labels.csv
+  kbet_per_label_all_repetitions.csv
+  kbet_per_label_summary.csv
 """
 
 from __future__ import annotations
@@ -36,7 +25,7 @@ import traceback
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 
-# The GPU is shared: kBET and the neighbour search run on the CPU only.
+# CPU only
 os.environ.setdefault("JAX_PLATFORMS", "cpu")
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -59,7 +48,7 @@ def obs_cache_path(exp_dir: Path, run: str) -> Path:
 
 
 def cache_obs_from_h5ad(exp_dir: Path, run: str) -> Path:
-    """Save the batch and cell type of each row of the run, in the row order of the embeddings."""
+    """Save batch and cell type of each embedding row."""
     import anndata as ad
     import numpy as np
 
@@ -79,7 +68,7 @@ def cache_obs_from_h5ad(exp_dir: Path, run: str) -> Path:
 
 
 def cache_obs_from_config(exp_dir: Path, runs: list[str], config_file: Path, experiment: str) -> None:
-    """Hyperparameter sweeps: rebuild the cells with the preprocessing of the benchmark (same rows for all runs)."""
+    """Rebuild the cells of a sweep with the benchmark preprocessing."""
     import numpy as np
 
     sys.path.insert(0, str(ROOT / "src"))
@@ -118,7 +107,7 @@ def job_paths(exp_dir: Path, run: str, method: str) -> tuple[Path, Path, Path]:
 
 
 def run_job(exp_dir: str, run: str, method: str) -> dict:
-    """kBET of one embedding. Runs in a worker process."""
+    """kBET of one embedding (worker)."""
     import numpy as np
     import pandas as pd
     import scib_metrics as sm
@@ -169,7 +158,7 @@ def run_job(exp_dir: str, run: str, method: str) -> dict:
 
 
 def check_old_value(exp_dir: Path, run: str, method: str, stored: float, n_neighbors: int = 30) -> None:
-    """Recompute the old stored value (mean of all the numbers of sm.kbet) to confirm the cell order."""
+    """Recompute the old kBET value to check the cell order."""
     import numpy as np
     import pandas as pd
     import scib_metrics as sm
@@ -241,11 +230,11 @@ def main() -> None:
                 jobs.append((exp_dir, run, method))
 
     if not args.aggregate_only and jobs:
-        # Largest embeddings first, so that the long jobs do not end up alone at the end.
+        # largest first
         jobs.sort(key=lambda j: job_paths(*j)[0].stat().st_size, reverse=True)
         print(f"{len(jobs)} embeddings to score with {args.workers} workers x {args.threads} threads", flush=True)
         failed = 0
-        # spawn: the parent may already hold numba/JAX threads (check-old, obs rebuild), which fork would copy.
+        # spawn, not fork: the parent may hold numba/JAX threads
         with ProcessPoolExecutor(max_workers=args.workers, mp_context=multiprocessing.get_context("spawn")) as pool:
             futures = {pool.submit(run_job, str(e), r, m): (e, r, m) for e, r, m in jobs}
             for done, future in enumerate(as_completed(futures), start=1):

@@ -1,23 +1,9 @@
 #!/usr/bin/env python
-"""Annotation experiment for the other integration methods, with the same cells, classifier and calibration as CLEAR.
+"""Annotation experiment for the baselines, with the same splits, classifier and calibration as CLEAR.
 
-For each task and seed, the cell subsets come from make_annotation_splits in _run_experiments_annotation.py. The
-config must set exclude_calibration_from_integration=true. Only the integration step changes:
-
-- scVI and scANVI learn from the same cells as CLEAR (ref_train + target_fit). Then they embed all the cells of
-  the task. The calibration and test cells never enter their training. scANVI gets the labels of the cells that
-  it learns from, which are the labels that CLEAR uses, and no other labels.
-- Harmony, Scanorama, fastMNN and ComBat cannot embed new cells. They integrate all the cells of the task at the
-  same time. They use the batch and never the cell-type label, so the calibration and test cells enter the
-  integration in the same way, both without label.
-
-After the integration, the steps are those of the CLEAR runs, with the same functions: a logistic regression on
-ref_train (simple) or on ref_train + target_fit (semi_supervised), APS Mondrian calibration on ref_cal or
-target_cal, and evaluation on target_unknown. The embedding of these methods does not depend on the cell type, so
-each cell has one embedding instead of one per candidate label.
-
-Each method uses the settings of the main benchmark (src/clear_integration/paper/_run_experiments.py) and writes
-to <CLEAR output_dir>-baselines/<method>/, with the same files as the CLEAR runs.
+Needs exclude_calibration_from_integration=true. scVI/scANVI train on ref_train + target_fit;
+Harmony, Scanorama, fastMNN and ComBat integrate all cells without labels.
+Writes to <CLEAR output_dir>-baselines/<method>/.
 """
 
 from __future__ import annotations
@@ -72,7 +58,7 @@ def run_completed(config, annotation, run_name: str, name_outputs: bool, method:
 
 
 def fit_and_embed(method: str, adata_train, adata_all, config):
-    """Train scVI or scANVI on adata_train with the benchmark settings, then embed every cell of adata_all."""
+    """Train scVI/scANVI on adata_train and embed adata_all."""
     from clear_integration.paper._run_experiments import scvi_model
 
     pd = ann.pd
@@ -88,8 +74,7 @@ def fit_and_embed(method: str, adata_train, adata_all, config):
                     early_stopping_patience=10, **common)
         return model.get_latent_representation(adata_all).astype(ann.np.float32)
 
-    # scANVI: every training cell keeps its label (CLEAR uses the same labels). No cell outside the training set
-    # gives a label: they are all embedded with the unlabeled category.
+    # scANVI: labels only for training cells
     label_key, unlabeled = config.cell_type_col, config.scanvi_unlabeled_category
     categories = adata_all.obs[label_key].astype("category").cat.categories.tolist()
     if unlabeled not in categories:
@@ -102,7 +87,7 @@ def fit_and_embed(method: str, adata_train, adata_all, config):
         model = scvi_model.SCANVI(adata_train, n_hidden=256, n_latent=config.scanvi_latent_dim)
         model.train(max_epochs=config.scanvi_max_epochs, batch_size=batch_size, early_stopping_patience=20, **common)
     except Exception as exc:
-        # Same retry as the benchmark: a last mini-batch of one cell breaks batch normalization.
+        # last mini-batch of one cell breaks batch norm
         if "Expected more than 1 value per channel" not in str(exc):
             raise
         logging.warning("scANVI mini-batch of size 1; retrying with batch_size=%d", int(batch_size * 0.95))
@@ -114,7 +99,7 @@ def fit_and_embed(method: str, adata_train, adata_all, config):
 
 
 def integrate(method: str, base_adata, cells_all, integration, config):
-    """Embedding of every cell in cells_all (rows in the order of cells_all)."""
+    """Embedding of cells_all, in order."""
     from clear_integration.paper import _run_experiments as rex
 
     if method in TRANSDUCTIVE:
@@ -126,7 +111,7 @@ def integrate(method: str, base_adata, cells_all, integration, config):
 
 @contextmanager
 def embedding_scores(embedding, cells_all):
-    """Make evaluate_scheme score cells with the method embedding: one embedding per cell, same classifier."""
+    """Score cells with the method embedding (one per cell)."""
     np = ann.np
     original = ann._candidate_conditioned_scores
 

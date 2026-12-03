@@ -1,10 +1,5 @@
 #!/usr/bin/env python
-"""Semi-supervised annotation experiments for the CLEAR paper.
-
-This runner is intentionally standalone: it reuses the existing CLEAR paper
-configuration and preprocessing helpers, but does not modify the integration
-implementation used by the original experiments.
-"""
+"""Annotation experiments for the CLEAR paper."""
 
 from __future__ import annotations
 
@@ -23,7 +18,7 @@ from typing import Any, Mapping, Optional
 import gc
 import os
 
-# Reduce fragmentation: the GPU is shared, so a large allocation may fail even with enough free memory.
+# reduce GPU memory fragmentation
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -43,7 +38,7 @@ load_and_prepare_data_cached = None
 
 
 def load_runtime_dependencies() -> None:
-    """Import the heavy CLEAR runtime only when training/evaluation is requested."""
+    """Lazy import of the CLEAR runtime."""
 
     global np
     global pd
@@ -231,9 +226,7 @@ ANNOTATION_EXTRA_KEYS = {
 
 SUPPORTED_SCHEMES = ("simple", "semi_supervised")
 DEFAULT_SET_METHODS = ("threshold", "mondrian", "aps", "aps_mondrian")
-# Randomized APS (Romano et al., 2020): the score of label c is the mass of the labels ranked above c plus
-# u * pi_c, with u ~ U(0, 1) drawn once per cell. Coverage is close to exact and sets can be empty;
-# "_nonempty" also keeps the arg-max. Only run when requested: the default methods stay the four above.
+# randomized APS (Romano et al., 2020), only when requested
 RANDOMIZED_SET_METHODS = ("aps_randomized", "aps_mondrian_randomized", "aps_mondrian_randomized_nonempty")
 SUPPORTED_SET_METHODS = DEFAULT_SET_METHODS + RANDOMIZED_SET_METHODS
 
@@ -250,12 +243,9 @@ class AnnotationConfig:
     set_methods: tuple[str, ...] = field(
         default_factory=lambda: ("threshold", "mondrian", "aps", "aps_mondrian")
     )
-    # True: CLEAR integrates only the cells that train the classifier (ref_train and target_fit). The cells that
-    # calibrate (ref_cal, target_cal) or are evaluated (target_unknown) never enter the integration.
-    # False keeps the original behavior, in which CLEAR also integrates ref_cal and target_cal.
+    # integrate only ref_train + target_fit
     exclude_calibration_from_integration: bool = False
-    # True: save the candidate-conditioned score matrices of the calibration and evaluated cells (one .npz per
-    # scheme), so that other set rules can be scored later without training CLEAR again.
+    # save calibration/eval score matrices (.npz per scheme)
     save_candidate_scores: bool = False
 
     def __post_init__(self) -> None:
@@ -638,8 +628,7 @@ def train_clear_known(
     calibration_fraction_default = 0.35
     build_data_val_fraction_default = 0.2
 
-    # With exclude_calibration, the calibration cells are already outside adata_known, so the Integrator keeps
-    # no reserve of its own. Its per-epoch diagnostics calibrate on that reserve and only feed plots: they are off.
+    # exclude_calibration: no Integrator calibration reserve, no diagnostics
     integrator = Integrator(
         seed_offset=config.seed,
         epochs=config.conftr_fixed_epochs or train_cvae_epochs_default,
@@ -708,25 +697,12 @@ def _fit_conformal_classifier(
     return clf, "ok"
 
 
-# ---------------------------------------------------------------------------
-# Conformal calibration primitives.
-#
-# Two orthogonal toggles produce the four supported variants:
-#   * set rule:      "threshold" (per-label probability cutoff) vs "aps"
-#                    (Adaptive Prediction Sets over the normalized score vector).
-#   * calibration:   marginal (one quantile) vs Mondrian (one quantile per class).
-#
-# Notation: ``S[i, c]`` is the candidate-conditioned probability
-# ``P(c | encode(x_i, batch_i, c))``. APS additionally uses the row-normalized
-# ``pi[i, c] = S[i, c] / sum_c S[i, c]``.
-# ---------------------------------------------------------------------------
+# Conformal sets: threshold or APS, marginal or Mondrian.
+# S[i, c] = P(c | encode(x_i, batch_i, c)); pi = S normalized per row.
 
 
 def _marginal_quantile(nonconformity_scores: np.ndarray, *, target_coverage: float) -> float:
-    """Split-conformal quantile q with P(score <= q) >= target_coverage on calibration.
-
-    An empty calibration set returns +inf, i.e. every candidate is accepted.
-    """
+    """Split-conformal quantile (+inf if there is no calibration)."""
 
     alpha = 1.0 - target_coverage
     scores = np.asarray(nonconformity_scores, dtype=np.float64)
@@ -770,11 +746,7 @@ def _normalize_scores(scores: np.ndarray) -> np.ndarray:
 
 
 def _aps_calibration_scores(pi_cal: np.ndarray, true_cols: np.ndarray) -> np.ndarray:
-    """APS nonconformity: cumulative normalized mass down to (and incl.) the true class.
-
-    Deterministic / conservative convention: classes tied with the true class are
-    placed after it (true class counted once), so coverage is never under-stated.
-    """
+    """APS score: cumulative mass up to the true class (ties placed after it)."""
 
     pi_cal = np.asarray(pi_cal, dtype=np.float64)
     true_cols = np.asarray(true_cols, dtype=int)
@@ -828,10 +800,7 @@ def _set_aps_mondrian(pi_row: np.ndarray, q_per_class: np.ndarray) -> list[int]:
 
 
 def _aps_randomized_scores(pi: np.ndarray, cols: np.ndarray, u: np.ndarray) -> np.ndarray:
-    """Randomized APS score (Romano et al., 2020) of label cols[i] for cell i.
-
-    Score = normalized mass of the labels ranked strictly above the label, plus u[i] times its own mass.
-    """
+    """Randomized APS score: mass above the label + u * its own mass."""
 
     pi = np.asarray(pi, dtype=np.float64)
     cols = np.asarray(cols, dtype=int)
@@ -845,10 +814,7 @@ def _aps_randomized_scores(pi: np.ndarray, cols: np.ndarray, u: np.ndarray) -> n
 
 
 def _set_aps_randomized(pi_row: np.ndarray, u: float, q_per_class: np.ndarray, keep_top: bool = False) -> list[int]:
-    """Randomized APS set: include c iff its randomized score (same u for every label of the cell) <= q_c.
-
-    With a constant q_per_class this is marginal randomized APS. The set can be empty; keep_top adds the arg-max.
-    """
+    """Randomized APS set. Can be empty unless keep_top."""
 
     pi_row = np.asarray(pi_row, dtype=np.float64)
     above = (pi_row[None, :] > pi_row[:, None]).astype(np.float64) @ pi_row  # mass ranked strictly above c
@@ -988,12 +954,7 @@ def evaluate_scheme(
     candidate_labels: list[str],
     score_dump_path: Optional[Path] = None,
 ) -> dict[str, tuple[pd.DataFrame, pd.DataFrame, dict[str, Any]]]:
-    """Evaluate one scheme under every requested conformal set-construction method.
-
-    Returns a mapping ``set_method -> (predictions, metrics, metadata)``. The
-    classifier and the candidate-conditioned score matrices for the calibration
-    and evaluation cells are computed once and shared across all methods.
-    """
+    """Evaluate one scheme with every set method. Returns {set_method: (predictions, metrics, metadata)}."""
 
     position_map = _original_to_known_positions(known_indices)
     known_labels = adata_known.obs[config.cell_type_col].astype(str).to_numpy()
@@ -1109,8 +1070,7 @@ def evaluate_scheme(
 
     n_eval = int(eval_indices.size)
 
-    # Randomized APS: u comes from its own generator (seed, scheme), so the global RNG state and the
-    # other set methods are unchanged. One u per calibration cell and one per evaluated cell.
+    # separate RNG for randomized APS, one u per cell
     u_cal = u_eval = None
     q_rnd = None
     q_rnd_class = None
@@ -1659,7 +1619,7 @@ def run_synthetic_smoke_test() -> None:
     assert clf is not None
     assert status == "ok"
 
-    # --- conformal primitives on synthetic candidate scores ---
+    # conformal sets on synthetic scores
     candidate_labels = ["alpha", "beta"]
     cand_to_idx = {label: idx for idx, label in enumerate(candidate_labels)}
     class_to_col = {str(label): pos for pos, label in enumerate(clf.classes_)}
@@ -1683,14 +1643,14 @@ def run_synthetic_smoke_test() -> None:
     )
     assert np.isfinite(q_aps)
 
-    # APS variants must never be empty; aps_mondrian must always keep the arg-max.
+    # APS sets never empty; aps_mondrian keeps the arg-max
     demo_rows = _normalize_scores(np.array([[0.9, 0.1], [0.4, 0.6], [0.5, 0.5]], dtype=np.float64))
     for row in demo_rows:
         assert len(_set_aps(row, q_aps)) >= 1
         mondrian_set = _set_aps_mondrian(row, q_aps_class)
         assert len(mondrian_set) >= 1
         assert int(np.argmax(row)) in mondrian_set
-    # The plain threshold rule may legitimately yield an empty set under a strict cutoff.
+    # threshold sets can be empty
     assert _set_threshold(np.array([0.0, 0.0]), -1.0) == []
 
     predictions = pd.DataFrame(
@@ -1879,7 +1839,7 @@ def main() -> None:
 
 
 def _release_gpu_memory() -> None:
-    """Return cached GPU memory to the driver so other users and later runs can use it."""
+    """Free cached GPU memory."""
     gc.collect()
     if torch is not None and torch.cuda.is_available():
         torch.cuda.empty_cache()

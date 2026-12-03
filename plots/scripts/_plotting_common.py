@@ -214,9 +214,7 @@ def _read_metrics(path: Path, source: str) -> pd.DataFrame:
     return metrics.rename(columns=METRIC_RENAMES)
 
 
-# kBET recomputed with kbet_per_label by paper/recompute_kbet.py (mean over cell types of the acceptance rate,
-# higher is better). The "kBET" of metrics_summary is the mean of all the numbers returned by scib_metrics.kbet,
-# which is not kBET: it is kept as kBET_legacy and never used in figures or tables.
+# kBET from paper/recompute_kbet.py; the old column is kept as kBET_legacy
 KBET_SUMMARY_NAME = "kbet_per_label_summary.csv"
 
 

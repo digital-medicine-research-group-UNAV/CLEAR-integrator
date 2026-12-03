@@ -25,13 +25,13 @@ from _plotting_common import (
 
 BASENAME = "figure3_rank_panels_abcd"
 MB_UMAP_PATH = OUTDIR / "umap_panel_MB-assay.png"
-# Metric groups of scIB (Luecken et al., 2022). PCR is not used: it failed in every run.
+# scIB metric groups (PCR left out)
 BIOLOGICAL_METRICS = ["ASW-L", "cLISI", "NMI", "ARI", "IsLa"]
 INTEGRATION_METRIC_CANDIDATES = ["iLISI", "kBET", "ASW-B", "GC"]
 
 
 def add_metric_ranks(df: pd.DataFrame, metrics: list[str]) -> pd.DataFrame:
-    """Rank the methods within each task; every metric is higher-is-better, so rank 1 is the highest value."""
+    """Rank methods per task (1 = highest value)."""
     out = df.copy()
     for metric in metrics:
         out[metric] = pd.to_numeric(out[metric], errors="coerce")
@@ -166,10 +166,7 @@ def method_summary(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def place_labels(ax: mpl.axes.Axes, labels: list, points: list) -> None:
-    """Move each label to the first candidate position free of other labels, points and axes edges.
-
-    Positions depend on the results, so fixed offsets alone can overlap after a new run.
-    """
+    """Place each label at the first position that overlaps nothing."""
     candidates = [
         (7, 7, "left", "bottom"), (7, -7, "left", "top"), (-7, 7, "right", "bottom"), (-7, -7, "right", "top"),
         (14, 18, "left", "bottom"), (14, -18, "left", "top"), (-14, 18, "right", "bottom"), (-14, -18, "right", "top"),
@@ -344,7 +341,7 @@ def main() -> None:
     bio_metrics = available_metrics(raw, BIOLOGICAL_METRICS)
     integration_metrics = available_metrics(raw, INTEGRATION_METRIC_CANDIDATES)
 
-    # Every listed metric must be present: a missing one would silently change the meaning of the panels.
+    # all metrics must be present
     missing = sorted(set(BIOLOGICAL_METRICS + INTEGRATION_METRIC_CANDIDATES) - set(bio_metrics + integration_metrics))
     if missing:
         raise ValueError(f"Metrics missing from the results: {', '.join(missing)}")

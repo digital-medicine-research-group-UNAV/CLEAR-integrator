@@ -1,8 +1,5 @@
 #!/usr/bin/env python
-"""
-Compare multiple batch integration strategies (scANVI, ComBat, Scanorama, scVI, Harmony, Fountain)
-on the MB_processed dataset and export the learned embeddings for downstream analysis.
-"""
+"""Benchmark CLEAR against other batch integration methods."""
 
 from __future__ import annotations
 
@@ -30,9 +27,9 @@ from anndata.io import read_csv, read_loom, read_text, read_elem
 from anndata.abc import CSRDataset, CSCDataset
 
 
-# Keep JAX from preallocating most GPU memory when metrics run after PyTorch models.
+# don't let JAX preallocate GPU memory
 os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
-# Reduce fragmentation: the GPU is shared, so a large allocation may fail even with enough free memory.
+# reduce GPU memory fragmentation
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 #os.environ.setdefault("JAX_PLATFORMS", "cpu")
 #os.environ.setdefault("JAX_PLATFORM_NAME", "cpu")
@@ -66,11 +63,10 @@ warnings.filterwarnings("ignore", category=FutureWarning, module="anndata")
 
 TRAINING_LOGREG_TARGET_COVERAGE = 0.90
 
-# Fraction of the validation cells kept as the final test set, the same for all methods.
+# fraction of validation cells used as test set
 EVALUATION_TEST_FRACTION = 0.5
 
-# Neighbours of the graph used by kbet_per_label (the value of the scib-metrics Benchmarker).
-# paper/recompute_kbet.py uses the same value.
+# neighbours for kbet_per_label
 KBET_N_NEIGHBORS = 90
 
 
@@ -114,7 +110,7 @@ class IntegrationConfig:
     metrics_batch_size: int = 256
     
     pca_components: int = 50
-    # Used by the performance benchmark (paper/run_performance.py); defaults keep the paper behaviour.
+    # performance benchmark options
     conftr_conformal: bool = True
     conftr_diagnostics: bool = True
     conftr_fixed_epochs: Optional[int] = None
@@ -322,7 +318,7 @@ def method_embedding_path(config: IntegrationConfig, method: str, run_name: Opti
 
 
 def _release_gpu_memory() -> None:
-    """Return cached GPU memory to the driver so other users and later methods can use it."""
+    """Free cached GPU memory."""
     gc.collect()
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
@@ -453,12 +449,7 @@ def set_global_seeds(seed: int) -> None:
 
 
 def filter_rare_reference_types(adata: sc.AnnData, config: IntegrationConfig) -> sc.AnnData:
-    """Keep cell types with enough cells in every reference batch.
-
-    min_cells_per_type counts cells across all batches, so a type can pass it with almost no reference
-    cells. The post hoc classifier and its calibration use reference cells only, so such a type may be
-    missing from them.
-    """
+    """Keep cell types with at least min_ref_cells_per_type cells in every reference batch."""
     if config.min_ref_cells_per_type <= 0:
         return adata
     cell_types = adata.obs[config.cell_type_col].astype(str)
@@ -709,13 +700,13 @@ def run_harmony(adata: sc.AnnData, config: IntegrationConfig) -> np.ndarray:
     return adata_harmony.obsm["X_pca_harmony"].astype(np.float32)
 
 def run_fastmnn(adata: sc.AnnData, config: IntegrationConfig) -> np.ndarray:
-    """Official batchelor::fastMNN, run in the isolated R environment of envs/fastmnn."""
+    """batchelor::fastMNN in the envs/fastmnn R environment."""
     logging.info("Running FastMNN integration")
     project_root = Path(__file__).resolve().parents[3]
     diagnostics_dir = config.output_dir / f"fastmnn_diagnostics_seed{config.seed}"
     diagnostics_dir.mkdir(parents=True, exist_ok=True)
 
-    # Cells-by-genes CSR holds the same arrays as the genes-by-cells CSC that R expects.
+    # CSR cells x genes = CSC genes x cells for R
     expression = sparse.csr_matrix(adata.layers[config.lognorm_layer], dtype=np.float32)
     expression.sort_indices()
     with tempfile.TemporaryDirectory(dir=config.output_dir, prefix=".fastmnn_") as temp_dir:
@@ -729,7 +720,7 @@ def run_fastmnn(adata: sc.AnnData, config: IntegrationConfig) -> np.ndarray:
         )
         del expression
 
-        # Runners usually start inside `pixi run`: drop its variables so R gets its own environment.
+        # drop pixi/conda variables so R uses its own environment
         r_env = {k: v for k, v in os.environ.items() if not k.startswith(("PIXI_", "CONDA_"))}
         subprocess.run(
             [
@@ -814,7 +805,7 @@ def run_conftr(adata: sc.AnnData, config: IntegrationConfig) -> np.ndarray:
 
     model.eval()
     with torch.no_grad():
-        # Encode/decode in chunks to avoid CUDA OOM on large datasets.
+        # chunks to avoid CUDA OOM
         chunk_size = 8192
         mu_chunks, logvar_chunks, recon_chunks = [], [], []
         for start in range(0, counts_tensor.shape[0], chunk_size):
@@ -1015,7 +1006,7 @@ def export_results(
     config: IntegrationConfig,
     umap_embeddings: Optional[Mapping[str, np.ndarray]] = None,
     umap_figures: Optional[Mapping[str, str]] = None,
-    metrics: Optional[pd.DataFrame] = None,   # <--- NUEVO
+    metrics: Optional[pd.DataFrame] = None,
     run_name: Optional[str] = None,
 ) -> Path:
     
@@ -1034,7 +1025,7 @@ def export_results(
     if umap_figures:
         output_adata.uns["integration_umap_figures"] = dict(umap_figures)
 
-    # --- NUEVO: métricas en .uns (JSON-izable) ---
+    # métricas en .uns
     if metrics is not None:
         output_adata.uns["integration_metrics"] = _metrics_df_to_uns_dict(metrics)
 
@@ -1058,7 +1049,7 @@ def get_pre_integration_representation(adata: sc.AnnData, config: IntegrationCon
     para comparar con los embeddings integrados mediante PCR.
     """
     ad = adata.copy()
-    # Garantiza que trabajamos con la capa log-normalizada que ya creas en load_and_prepare_data
+    # capa log-normalizada de load_and_prepare_data
     ad.X = ad.layers[config.lognorm_layer].astype(np.float32, copy=True)
     sc.pp.pca(ad, n_comps=config.pca_components, svd_solver="arpack")
     return ad.obsm["X_pca"][:, : config.pca_components].astype(np.float32)
@@ -1086,7 +1077,7 @@ def compute_integration_metrics(
     labels  = base_adata.obs[config.cell_type_col].astype(str).to_numpy()
 
     train_idx = np.asarray(train_loader.dataset.indices, dtype=int) if train_loader is not None else None
-    # Coverage is evaluated only on the test cells, which CLEAR training never reads.
+    # coverage only on test cells
     val_idx = np.asarray(test_indices, dtype=int) if test_indices is not None else None
     
     # PRE: representación previa a la integración (para PCR), si procede
@@ -1114,9 +1105,7 @@ def compute_integration_metrics(
                 )
 
             nn = _neighbors(config.metrics_k)
-            # kBET as scIB defines it: per cell type, then averaged; higher is better. kbet_per_label uses up to 70
-            # neighbours per cell type, so it gets its own graph. sm.kbet returns (acceptance rate, per-cell
-            # statistics, per-cell p-values), and _as_scalar averaged all of them, which is not kBET.
+            # kBET per cell type (scIB), own neighbour graph
             nn_kbet = _neighbors(KBET_N_NEIGHBORS)
 
             cluster_scores = sm.nmi_ari_cluster_labels_leiden(
@@ -1221,7 +1210,6 @@ def compute_integration_metrics(
                         categorical=True,    # que scib-metrics haga el one-hot
                         scale=True,
                     )
-                    # <- AQUÍ va exactamente lo que preguntabas:
                     row["PCR"] = _as_scalar(pcr_val)
             except Exception as e:
                 logging.warning("PCR failed for %s: %s", method, e)
@@ -1774,7 +1762,7 @@ def collect_run_problems(
     metrics_tables: Sequence[pd.DataFrame],
     config: IntegrationConfig,
 ) -> List[str]:
-    """Everything that went wrong in an experiment, including failures the run survived."""
+    """List the failures of an experiment."""
     problems = []
     for run_name, run_state in manifest.get("runs", {}).items():
         if run_state.get("status") != "done":

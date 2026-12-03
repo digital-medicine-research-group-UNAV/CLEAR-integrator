@@ -1,7 +1,7 @@
 #!/usr/bin/env Rscript
-# Run the official batchelor::fastMNN on a matrix written by run_fastmnn() in _run_experiments.py.
+# batchelor::fastMNN on the matrix written by run_fastmnn().
 # Usage: Rscript fastmnn_runner.R <input_dir> <output_dir> <diagnostics_dir> <seed> <d> <k> <ndist>
-# Any problem stops the script with a non-zero exit code: there is no fallback to uncorrected data.
+# Stops on any error, no fallback.
 
 args <- commandArgs(trailingOnly = TRUE)
 stopifnot(length(args) == 7L)
@@ -30,7 +30,7 @@ dims <- as.integer(readLines(file.path(input_dir, "dims.txt")))
 n_genes <- dims[1]
 n_cells <- dims[2]
 
-# Compressed-column arrays of the genes-by-cells matrix.
+# CSC arrays, genes x cells
 expression <- new(
   "dgCMatrix",
   i = read_binary("indices.bin", "integer", 4L),
@@ -46,7 +46,7 @@ set.seed(seed)
 corrected <- batchelor::fastMNN(expression, batch = batches, k = k, d = d, ndist = ndist, cos.norm = TRUE)
 
 embedding <- reducedDim(corrected, "corrected")
-# fastMNN restores the input order; check it instead of assuming it.
+# check cell order
 stopifnot(identical(rownames(embedding), colnames(expression)), all(is.finite(embedding)))
 
 con <- file(file.path(output_dir, "embedding.bin"), "wb")
@@ -54,7 +54,7 @@ writeBin(as.vector(embedding), con, size = 8L)  # column-major
 close(con)
 writeLines(as.character(dim(embedding)), file.path(output_dir, "embedding_dims.txt"))
 
-# Diagnostics: pairs, batch size, skipped merges and lost variance of each merge step (batchelor merge.info).
+# merge diagnostics
 merge_info <- metadata(corrected)$merge.info
 lost_var <- as.matrix(merge_info$lost.var)
 colnames(lost_var) <- paste0("lost_var_", colnames(lost_var))
