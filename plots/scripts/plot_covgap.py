@@ -25,6 +25,19 @@ from _plotting_common import (
 
 BASENAME = "figure2_covgap"
 
+# CovGap (logreg_covgap) is the largest gap over the nine target coverages, so Figure 2 calls it worst-case.
+WORST_CASE_LABELS = {
+    "title": "Worst-case coverage gap across benchmark tasks",
+    "colorbar": "Worst-case coverage gap (target - empirical)",
+    "metric": "WorstCovGap",
+}
+# Figure 4 (plot_covgap90.py) reuses this layout for the gap at 90% target coverage only, which is not worst-case.
+COVGAP_LABELS = {
+    "title": "Coverage gap across benchmark tasks",
+    "colorbar": "Coverage gap (target - empirical)",
+    "metric": "CovGap",
+}
+
 
 def panel_label(ax: mpl.axes.Axes, label: str) -> None:
     ax.text(
@@ -51,7 +64,7 @@ def heatmap_text_color(value: float, norm: mpl.colors.Normalize, cmap: mpl.color
     return "white" if luminance < 0.45 else "#1F1F1F"
 
 
-def plot_covgap_heatmap(ax: mpl.axes.Axes, df: pd.DataFrame) -> mpl.cm.ScalarMappable:
+def plot_covgap_heatmap(ax: mpl.axes.Axes, df: pd.DataFrame, text: dict) -> mpl.cm.ScalarMappable:
     tasks = list(df["Task"].cat.categories)
     methods = method_labels(df)
     cov_matrix = (
@@ -74,7 +87,7 @@ def plot_covgap_heatmap(ax: mpl.axes.Axes, df: pd.DataFrame) -> mpl.cm.ScalarMap
     ax.set_yticklabels(tasks, fontsize=12)
     ax.set_xlabel("Method", fontweight="bold", labelpad=8)
     ax.set_ylabel("Integration challenge", fontweight="bold", labelpad=10)
-    ax.set_title("Coverage gap across benchmark tasks", loc="left", pad=8, fontweight="bold")
+    ax.set_title(text["title"], loc="left", pad=8, fontweight="bold")
     panel_label(ax, "A")
 
     ax.set_xticks(np.arange(-0.5, len(methods), 1), minor=True)
@@ -98,7 +111,7 @@ def plot_covgap_heatmap(ax: mpl.axes.Axes, df: pd.DataFrame) -> mpl.cm.ScalarMap
     return image
 
 
-def plot_pass_rate(ax: mpl.axes.Axes, df: pd.DataFrame) -> None:
+def plot_pass_rate(ax: mpl.axes.Axes, df: pd.DataFrame, text: dict) -> None:
     keys = method_keys(df)
     labels = [METHOD_LABELS[key] for key in keys]
     total_tasks = df["Task"].nunique()
@@ -112,7 +125,9 @@ def plot_pass_rate(ax: mpl.axes.Axes, df: pd.DataFrame) -> None:
     ax.set_yticklabels(labels, fontsize=12)
     ax.invert_yaxis()
     ax.set_xlim(0, total_tasks + 0.75)
-    ax.set_xlabel(f"Valid tasks (CovGap <= {VALID_COVGAP_THRESHOLD:.2f})", fontweight="bold", labelpad=6)
+    ax.set_xlabel(
+        f"Valid tasks ({text['metric']} <= {VALID_COVGAP_THRESHOLD:.2f})", fontweight="bold", labelpad=6
+    )
     ax.set_title("Operational validity pass rate", loc="left", pad=8, fontweight="bold")
     panel_label(ax, "B")
     clean_axis(ax)
@@ -121,7 +136,7 @@ def plot_pass_rate(ax: mpl.axes.Axes, df: pd.DataFrame) -> None:
         ax.text(value + 0.12, yi, f"{int(value)}/{total_tasks}", ha="left", va="center", fontsize=10, color="#222222")
 
 
-def plot_shortfall_distribution(ax: mpl.axes.Axes, df: pd.DataFrame) -> None:
+def plot_shortfall_distribution(ax: mpl.axes.Axes, df: pd.DataFrame, text: dict) -> None:
     keys = method_keys(df)
     labels = [METHOD_LABELS[key] for key in keys]
     data = [df.loc[df["MethodKey"] == key, "Coverage_shortfall"].to_numpy(dtype=float) for key in keys]
@@ -159,7 +174,7 @@ def plot_shortfall_distribution(ax: mpl.axes.Axes, df: pd.DataFrame) -> None:
     ax.axhline(VALID_COVGAP_THRESHOLD, color="#222222", linestyle=(0, (3, 3)), linewidth=0.8)
     ax.set_xticks(positions)
     ax.set_xticklabels(labels, rotation=35, ha="right", rotation_mode="anchor", fontsize=12)
-    ax.set_ylabel("Coverage shortfall, max(CovGap, 0)", fontweight="bold", labelpad=8)
+    ax.set_ylabel(f"Coverage shortfall, max({text['metric']}, 0)", fontweight="bold", labelpad=8)
     ax.set_title("Shortfall distribution", loc="left", pad=8, fontweight="bold")
     panel_label(ax, "C")
     clean_axis(ax)
@@ -175,22 +190,22 @@ def plot_shortfall_distribution(ax: mpl.axes.Axes, df: pd.DataFrame) -> None:
     )
 
 
-def make_figure(df: pd.DataFrame) -> list:
+def make_figure(df: pd.DataFrame, text: dict = WORST_CASE_LABELS) -> list:
     configure_matplotlib("covgap")
     fig = plt.figure(figsize=(11.69, 8.27), constrained_layout=True)
     grid = fig.add_gridspec(2, 2, width_ratios=[1.52, 1.0], height_ratios=[0.95, 1.05])
 
     ax_heatmap = fig.add_subplot(grid[:, 0])
-    image = plot_covgap_heatmap(ax_heatmap, df)
+    image = plot_covgap_heatmap(ax_heatmap, df, text)
     colorbar = fig.colorbar(image, ax=ax_heatmap, fraction=0.046, pad=0.025)
-    colorbar.set_label("Coverage gap (target - empirical)", fontweight="bold", labelpad=8)
+    colorbar.set_label(text["colorbar"], fontweight="bold", labelpad=8)
     colorbar.ax.tick_params(labelsize=9.0, width=0.7, length=3.0)
 
     ax_pass = fig.add_subplot(grid[0, 1])
-    plot_pass_rate(ax_pass, df)
+    plot_pass_rate(ax_pass, df, text)
 
     ax_shortfall = fig.add_subplot(grid[1, 1])
-    plot_shortfall_distribution(ax_shortfall, df)
+    plot_shortfall_distribution(ax_shortfall, df, text)
 
     return save_all(fig, BASENAME, tight=True)
 

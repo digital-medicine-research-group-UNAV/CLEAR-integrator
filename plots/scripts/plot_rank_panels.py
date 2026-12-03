@@ -25,18 +25,18 @@ from _plotting_common import (
 
 BASENAME = "figure3_rank_panels_abcd"
 MB_UMAP_PATH = OUTDIR / "umap_panel_MB-assay.png"
-BIOLOGICAL_METRICS = ["ASW-L", "GC", "NMI", "ARI", "IsLa"]
-INTEGRATION_METRIC_CANDIDATES = ["iLISI", "cLISI", "kBET", "ASW-B", "PCR"]
-LOWER_IS_BETTER = {"kBET"}
+# Metric groups of scIB (Luecken et al., 2022). PCR is not used: it failed in every run.
+BIOLOGICAL_METRICS = ["ASW-L", "cLISI", "NMI", "ARI", "IsLa"]
+INTEGRATION_METRIC_CANDIDATES = ["iLISI", "kBET", "ASW-B", "GC"]
 
 
 def add_metric_ranks(df: pd.DataFrame, metrics: list[str]) -> pd.DataFrame:
+    """Rank the methods within each task; every metric is higher-is-better, so rank 1 is the highest value."""
     out = df.copy()
     for metric in metrics:
         out[metric] = pd.to_numeric(out[metric], errors="coerce")
-        ascending = metric in LOWER_IS_BETTER
         out[f"{metric}_rank"] = out.groupby("Task", observed=True)[metric].rank(
-            ascending=ascending,
+            ascending=False,
             method="average",
         )
     return out
@@ -165,6 +165,42 @@ def method_summary(df: pd.DataFrame) -> pd.DataFrame:
     return summary
 
 
+def place_labels(ax: mpl.axes.Axes, labels: list, points: list) -> None:
+    """Move each label to the first candidate position free of other labels, points and axes edges.
+
+    Positions depend on the results, so fixed offsets alone can overlap after a new run.
+    """
+    candidates = [
+        (7, 7, "left", "bottom"), (7, -7, "left", "top"), (-7, 7, "right", "bottom"), (-7, -7, "right", "top"),
+        (14, 18, "left", "bottom"), (14, -18, "left", "top"), (-14, 18, "right", "bottom"), (-14, -18, "right", "top"),
+        (-7, 24, "right", "bottom"), (7, 24, "left", "bottom"), (-7, -24, "right", "top"), (7, -24, "left", "top"),
+    ]
+    renderer = ax.figure.canvas.get_renderer()
+    axes_box = ax.get_window_extent(renderer)
+    point_px = [ax.transData.transform(point) for point in points]
+    placed = []
+
+    for label in labels:
+        preferred = (*label.xyann, label.get_ha(), label.get_va())
+        best, best_cost = preferred, np.inf
+        for dx, dy, ha, va in [preferred] + candidates:
+            label.xyann = (dx, dy)
+            label.set_ha(ha)
+            label.set_va(va)
+            box = label.get_window_extent(renderer)
+            cost = sum(box.overlaps(other) for other in placed) * 10
+            cost += sum(box.x0 <= x <= box.x1 and box.y0 <= y <= box.y1 for x, y in point_px) * 10
+            cost += (box.x0 < axes_box.x0) + (box.x1 > axes_box.x1) + (box.y0 < axes_box.y0) + (box.y1 > axes_box.y1)
+            if cost < best_cost:
+                best, best_cost = (dx, dy, ha, va), cost
+            if cost == 0:
+                break
+        label.xyann = best[:2]
+        label.set_ha(best[2])
+        label.set_va(best[3])
+        placed.append(label.get_window_extent(renderer))
+
+
 def plot_overall_position(ax: mpl.axes.Axes, summary: pd.DataFrame) -> None:
     offsets = {
         "scANVI": (-7, -7, "right", "top"),
@@ -172,8 +208,11 @@ def plot_overall_position(ax: mpl.axes.Axes, summary: pd.DataFrame) -> None:
         "scVI": (12, 18, "left", "bottom"),
         "Harmony": (-18, -18, "right", "top"),
         "Combat": (7, 10, "left", "bottom"),
+        "FastMNN": (-7, 7, "right", "bottom"),
         "Scanorama": (7, -5, "left", "top"),
     }
+    labels = []
+    points = []
 
     for _, row in summary.iterrows():
         method = row["Method"]
@@ -184,7 +223,8 @@ def plot_overall_position(ax: mpl.axes.Axes, summary: pd.DataFrame) -> None:
         ax.scatter(x, y, s=34, color=color, edgecolor="white", linewidth=0.65, zorder=3)
 
         dx, dy, ha, va = offsets.get(method, (7, 5, "left", "bottom"))
-        ax.annotate(
+        points.append((x, y))
+        labels.append(ax.annotate(
             f"{method}\n({x:.2f}, {y:.2f})\n{int(row['valid_tasks'])}/{int(row['total_tasks'])} valid",
             xy=(x, y),
             xytext=(dx, dy),
@@ -195,16 +235,16 @@ def plot_overall_position(ax: mpl.axes.Axes, summary: pd.DataFrame) -> None:
             ha=ha,
             va=va,
             linespacing=1.02,
-        )
+        ))
 
     max_rank = max(
         float(summary["mean_integration_by_task_rank"].max()),
         float(summary["mean_biological_conservation_rank"].max()),
     )
-    upper = min(6.20, max(5.65, np.ceil(max_rank * 2) / 2 + 0.65))
+    upper = min(len(summary) + 0.20, max(5.65, np.ceil(max_rank * 2) / 2 + 0.65))
     ax.set_xlim(0.8, upper)
     ax.set_ylim(upper, 0.8)
-    ax.set_xlabel("Mean variance removal rank", fontsize=8.8, labelpad=4)
+    ax.set_xlabel("Mean batch correction rank", fontsize=8.8, labelpad=4)
     ax.set_ylabel("Mean biological conservation rank", fontsize=8.8, labelpad=4)
     ax.set_title("Overall benchmark position", fontsize=9.2, pad=6, fontweight="bold")
     ax.grid(color="#D8D8D8", linestyle="--", linewidth=0.55)
@@ -212,6 +252,7 @@ def plot_overall_position(ax: mpl.axes.Axes, summary: pd.DataFrame) -> None:
     ax.spines["right"].set_visible(False)
     ax.tick_params(labelsize=7.2)
     panel_label(ax, "C", x=-0.15, y=1.04)
+    place_labels(ax, labels, points)
 
 
 def trim_white_border(image: np.ndarray, threshold: float = 0.985) -> np.ndarray:
@@ -266,7 +307,7 @@ def make_figure(df: pd.DataFrame) -> list:
     rank_heatmap(
         ax_b,
         matrix_for(df, "mean_integration_by_task_rank"),
-        "Variance removal by task",
+        "Batch correction by task",
         "B",
         show_y_labels=False,
     )
@@ -303,10 +344,10 @@ def main() -> None:
     bio_metrics = available_metrics(raw, BIOLOGICAL_METRICS)
     integration_metrics = available_metrics(raw, INTEGRATION_METRIC_CANDIDATES)
 
-    if not bio_metrics:
-        raise ValueError("No biological metrics were found.")
-    if not integration_metrics:
-        raise ValueError("No integration metrics were found.")
+    # Every listed metric must be present: a missing one would silently change the meaning of the panels.
+    missing = sorted(set(BIOLOGICAL_METRICS + INTEGRATION_METRIC_CANDIDATES) - set(bio_metrics + integration_metrics))
+    if missing:
+        raise ValueError(f"Metrics missing from the results: {', '.join(missing)}")
 
     df = add_summary_ranks(raw, bio_metrics, integration_metrics)
     write_source_outputs(df, loaded, bio_metrics, integration_metrics)

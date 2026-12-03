@@ -29,8 +29,8 @@ CLEAR_RED = "#B2182B"
 CELL_RATIO = 1.45         # width : height of every UMAP cell (keeps them uniform)
 POINT_SIZE = 3.2
 CELL_FACECOLOR = "#F4F4F7"
-# "cols":  2 rows (Batch / Cell type) x 6 method columns  -> canonical, but a wide strip.
-# "stacked": 3 methods per band, Batch over Cell type     -> fills the panel; larger UMAPs.
+# "cols":  2 rows (Batch / Cell type) x N method columns  -> canonical, but a wide strip.
+# "stacked": 4 methods per band, Batch over Cell type     -> fills the panel; larger UMAPs.
 LAYOUT = os.environ.get("MB_PANEL_LAYOUT", "stacked")
 
 
@@ -133,6 +133,26 @@ def add_legends(
     ctype_legend.get_title().set_fontsize(title_fontsize)
 
 
+def add_slot_legends(leg_ax: mpl.axes.Axes, data: PanelData) -> None:
+    """Batch and Cell type legends side by side in a free method slot."""
+    leg_ax.axis("off")
+    common = dict(
+        loc="upper left", frameon=False, handletextpad=0.3, labelspacing=0.32, fontsize=10.5, borderaxespad=0.0,
+    )
+    batch_legend = leg_ax.legend(
+        legend_handles(data.batch_colors, len(data.batch_cats), 8.0), data.batch_cats,
+        title="Batch", bbox_to_anchor=(0.0, 1.0), **common,
+    )
+    leg_ax.add_artist(batch_legend)
+    ctype_legend = leg_ax.legend(
+        legend_handles(data.ctype_colors, len(data.ctype_cats), 8.0), data.ctype_cats,
+        title="Cell type", bbox_to_anchor=(0.44, 1.0), **common,
+    )
+    for legend in (batch_legend, ctype_legend):
+        legend.get_title().set_fontweight("bold")
+        legend.get_title().set_fontsize(11.5)
+
+
 def layout_cols(data: PanelData) -> mpl.figure.Figure:
     """2 rows (Batch / Cell type) x N method columns + shared legends (wide strip)."""
     n = len(data.methods)
@@ -155,10 +175,11 @@ def layout_cols(data: PanelData) -> mpl.figure.Figure:
     return fig
 
 
-def layout_stacked(data: PanelData, per_band: int = 3) -> mpl.figure.Figure:
+def layout_stacked(data: PanelData, per_band: int = 4) -> mpl.figure.Figure:
     """Methods split into bands; within each band Batch sits over Cell type.
 
     Fills the panel's slot better than the wide strip, so every UMAP is larger.
+    The shared legends use the free slot of the last band.
     """
     methods = data.methods
     bands = [methods[i:i + per_band] for i in range(0, len(methods), per_band)]
@@ -171,11 +192,10 @@ def layout_stacked(data: PanelData, per_band: int = 3) -> mpl.figure.Figure:
             height_ratios.append(band_gap)
         height_ratios.extend([1.0, 1.0])
     nrows = len(height_ratios)
-    ncols = per_band + 1  # + shared-legend column
 
-    fig = plt.figure(figsize=(9.2, 5.9))
+    fig = plt.figure(figsize=(10.4, 6.1))
     gs = fig.add_gridspec(
-        nrows, ncols, width_ratios=[1.0] * per_band + [0.58], height_ratios=height_ratios,
+        nrows, per_band, height_ratios=height_ratios,
         wspace=0.07, hspace=0.12, left=0.045, right=0.995, top=0.94, bottom=0.02,
     )
     for b, band in enumerate(bands):
@@ -191,10 +211,7 @@ def layout_stacked(data: PanelData, per_band: int = 3) -> mpl.figure.Figure:
             if col == 0:
                 ax_b.set_ylabel("Batch", fontsize=12.0, fontweight="bold", color="#333333", labelpad=4)
                 ax_c.set_ylabel("Cell type", fontsize=12.0, fontweight="bold", color="#333333", labelpad=4)
-    add_legends(
-        fig.add_subplot(gs[:, per_band]), data, ct_anchor=0.62,
-        leg_x=0.12, fontsize=12.5, title_fontsize=13.5, markersize=10.0,
-    )
+    add_slot_legends(fig.add_subplot(gs[nrows - 2:, per_band - 1]), data)
     return fig
 
 

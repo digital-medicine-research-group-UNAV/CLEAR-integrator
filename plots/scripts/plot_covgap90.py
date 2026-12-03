@@ -11,7 +11,7 @@ from _plotting_common import (
     print_warnings,
     write_loaded_experiments,
 )
-from plot_covgap import make_figure
+from plot_covgap import COVGAP_LABELS, make_figure
 
 
 BASENAME = "figure4_covgap90"
@@ -36,7 +36,7 @@ def main() -> None:
     previous_basename = plot_covgap.BASENAME
     plot_covgap.BASENAME = BASENAME
     try:
-        figure_paths = make_figure(df)
+        figure_paths = make_figure(df, text=COVGAP_LABELS)
     finally:
         plot_covgap.BASENAME = previous_basename
         plt.close("all")
