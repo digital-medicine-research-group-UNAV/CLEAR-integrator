@@ -1,9 +1,7 @@
 #!/usr/bin/env python
-"""Generate the runtime and memory figure from results/performance/raw.csv.
+"""Runtime and memory figure from results/performance/raw.csv.
 
-The benchmark measures all methods on one dataset (see the runtime and memory section of docs/RUN_EXPERIMENTS.md). Panels A-C
-compare CLEAR with the other methods. Panel D pairs CLEAR with the same cVAE trained without the conformal
-loss (same data, batch size, seed and number of epochs) and shows the ratio CLEAR / cVAE.
+A-C: all methods. D: ratio CLEAR / cVAE without the conformal loss.
 """
 
 from __future__ import annotations

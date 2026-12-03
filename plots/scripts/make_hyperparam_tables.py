@@ -1,11 +1,9 @@
 #!/usr/bin/env python
-"""Write the five hyperparameter-sensitivity tables (DKD) as LaTeX, with kBET from kbet_per_label.
+"""LaTeX tables of the DKD hyperparameter sweeps (iLISI, cLISI, ARI, kBET).
 
-Values: metrics_all_repetitions_pruebas-<sweep>.csv (one run per configuration) for iLISI, cLISI and ARI, and
-kbet_per_label_summary.csv of paper/recompute_kbet.py for kBET (acceptance rate per cell type, averaged over cell
-types; higher is better). Captions, labels and layout are those of the tables already in the manuscript.
+kBET comes from kbet_per_label_summary.csv (paper/recompute_kbet.py).
 
-Usage: python make_hyperparam_tables.py [--root PROJECT_FOLDER]   (default: this repository)
+Usage: python make_hyperparam_tables.py [--root PROJECT_FOLDER]
 """
 
 from __future__ import annotations

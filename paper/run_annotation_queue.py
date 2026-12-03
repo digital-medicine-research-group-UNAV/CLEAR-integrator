@@ -1,26 +1,12 @@
 #!/usr/bin/env python3
-"""Run the extra annotation tasks (CLEAR and the baselines) without losing work to a crash.
+"""Run the extra annotation tasks (CLEAR and baselines) with retries.
 
-Two queues run at the same time: one for CLEAR (`_run_experiments_annotation.py`) and one for the
-baselines (`_run_annotation_baselines.py`). Each queue runs the tasks in order, one at a time.
-
-For each job the launcher:
-1. waits until enough RAM and GPU memory stay free for `--admission-seconds`;
-2. starts the runner with `--resume` in its own process group, with a high OOM score, so that if the
-   server runs out of RAM the kernel stops this job before the jobs of other users;
-3. checks the output files when the runner stops. If the exit code is not 0 or files are missing, it
-   waits (10 min, doubled on each retry) and starts the job again with `--resume`, which skips the
-   seeds that are complete. After `--max-attempts` failures the job goes to "review" and the queue
-   continues with the next task.
-
-Launching it again is safe: complete jobs are detected from their files and skipped.
+Two queues in parallel, one for CLEAR and one for the baselines. A job starts when enough RAM and
+GPU memory are free. Failed jobs restart with --resume; after --max-attempts they go to "review".
 
     python3 paper/run_annotation_queue.py --dry-run
     setsid nohup python3 paper/run_annotation_queue.py > logs/annotation_extra_queue.log 2>&1 < /dev/null &
     python3 paper/run_annotation_queue.py --status
-
-Stop it with `kill <launcher pid>`: running jobs are stopped too, and the next launch resumes them.
-Standard library only.
 """
 from __future__ import annotations
 
@@ -36,7 +22,7 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-# Interpreter of the runners: the one that starts this launcher, unless CLEAR_PYTHON names another environment.
+# python for the runners
 PY = os.environ.get("CLEAR_PYTHON", sys.executable)
 RUNNERS = {"clear": "paper/_run_experiments_annotation.py", "baselines": "paper/_run_annotation_baselines.py"}
 BASELINES = ("scvi", "scanvi", "harmony", "scanorama", "fastmnn", "combat")
@@ -45,7 +31,7 @@ SEEDS = (42, 43, 44, 45, 46)
 STATE = ROOT / "logs" / "annotation_extra_queue_state.json"
 LOCK = ROOT / "logs" / "annotation_extra_queue.lock"
 
-# (config file in paper/, experiment, size class). Order = order of execution in each queue.
+# (config, experiment, size), in run order
 TASKS = [
     ("kidsney-batch-annotation-calheldout-randaps-config.json", "experimento-batch-annotation-calheldout", "small"),
     ("atac-annotation-calheldout-randaps-config.json", "experimento-batch-annotation-calheldout", "medium"),
@@ -55,7 +41,7 @@ TASKS = [
     ("immune-annotation-calheldout-randaps-config.json", "experimento-assay-annotation-calheldout", "large"),
     ("immune-annotation-calheldout-randaps-config.json", "experimento-development-annotation-calheldout", "large"),
 ]
-# Free memory required before a job starts: (RAM GiB, GPU MiB). GPU values: benchmark peaks + margin.
+# free memory needed to start a job: (RAM GiB, GPU MiB)
 NEEDS = {"small": (15, 6000), "medium": (45, 14000), "large": (90, 22000)}
 
 
@@ -118,7 +104,7 @@ def group_alive(pgid: int) -> bool:
 
 
 def high_oom_score() -> None:
-    """Runs in the child before exec: own process group, and the kernel picks it first under OOM."""
+    """Child setup: own process group and high OOM score."""
     os.setsid()
     try:
         Path("/proc/self/oom_score_adj").write_text("500")

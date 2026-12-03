@@ -186,10 +186,10 @@ def save_latent_umap(latent_np: np.ndarray, title_suffix: str, filename: str) ->
 
 def plot_training_curves(model, plots_dir=plots_dir, highlight_epoch: int = 21, verbose: int | bool = 2):
     """
-    Genera:
-      - training_curves_losses.png: SOLO total train/val, eje Y log, vline en highlight_epoch
-      - training_curves_coverage.png: cobertura (global y por clase) + y=0.9 + vline en highlight_epoch
-      - training_history.csv: histórico completo
+    Writes:
+      - training_curves_losses.png: total train/val loss, log y-axis, vline at highlight_epoch
+      - training_curves_coverage.png: coverage (overall and per class), y=0.9, vline at highlight_epoch
+      - training_history.csv: full history
     """
     if not hasattr(model, "history") or len(model.history) == 0:
         _vprint(verbose, 1, "No hay histórico en model.history; ¿ejecutaste el entrenamiento?")
@@ -251,9 +251,9 @@ def plot_training_curves(model, plots_dir=plots_dir, highlight_epoch: int = 21, 
 
 def plot_conftr_diagnostics(model, plots_dir=plots_dir):
     """
-    Genera:
-      - conftr_inclusion_curves.png: true_incl y other_incl para train/val.
-      - conftr_diagnostics_subplots.png: resto de métricas ConfTr en subgráficas.
+    Writes:
+      - conftr_inclusion_curves.png: true_incl and other_incl for train/val
+      - conftr_diagnostics_subplots.png: the other ConfTr metrics
     """
     import math
     import os
@@ -414,10 +414,7 @@ def _pav_decreasing_blocks(y: np.ndarray) -> np.ndarray:
 
 
 def _soft_sort_l2_torch(values: torch.Tensor, tau: float) -> torch.Tensor:
-    """
-    Ascending L2 soft sort (Blondel et al., 2020) in pure PyTorch.
-    Same forward and gradient as torchsort.soft_sort(regularization="l2").
-    """
+    """L2 soft sort (Blondel et al., 2020) in PyTorch, same as torchsort.soft_sort."""
     n = values.numel()
     s = torch.sort(-values, descending=True).values
     w = torch.arange(n, 0, -1, device=values.device, dtype=values.dtype) / tau
@@ -436,14 +433,14 @@ def _softsort_1d(values: torch.Tensor, tau: float, ascending: bool = True):
     s = None
     if torchsort is not None and not _TORCHSORT_FAILED:
         try:
-            # torchsort expects a 2-D (batch, n) tensor and always sorts ascending.
+            # torchsort: 2-D input, ascending
             if values.is_cuda and not _TORCHSORT_CUDA_AVAILABLE:
                 s = torchsort.soft_sort(values.cpu().reshape(1, -1), regularization_strength=tau)
             else:
                 try:
                     s = torchsort.soft_sort(values.reshape(1, -1), regularization_strength=tau)
                 except ImportError:
-                    # torchsort was built without its CUDA extension: run it on CPU.
+                    # no CUDA extension: run on CPU
                     _TORCHSORT_CUDA_AVAILABLE = False
                     warnings.warn("torchsort CUDA extension not available; running soft sort on CPU.",
                                   RuntimeWarning)
@@ -459,10 +456,7 @@ def _softsort_1d(values: torch.Tensor, tau: float, ascending: bool = True):
     return s if ascending else s.flip(0)
 
 def _smooth_quantile_1d(values: torch.Tensor, q: float, tau: float = 1e-2) -> torch.Tensor:
-    """
-    Straight-through quantile for 1D tensors: the forward pass uses the exact empirical
-    quantile and the backward pass uses the gradient of the mean. `tau` has no effect.
-    """
+    """Straight-through quantile: exact quantile forward, gradient of the mean backward. tau is unused."""
     n = values.shape[0]
     q = max(0.0, min(1.0, float(q)))
     if n <= 1:
@@ -545,10 +539,7 @@ def _true_label_pvalue_diagnostics_mondrian(
     K: int,
     alphas=TRUE_LABEL_PVALUE_ALPHAS,
 ):
-    """
-    Detached diagnostic for class-conditional true-label conformal p-values.
-    Larger scores are better, so p_y(x) = (1 + #{cal same-class scores <= score_y(x)}) / (n_k + 1).
-    """
+    """Class-conditional conformal p-values of the true label (diagnostic, detached)."""
     diag = _empty_true_label_pvalue_diag(alphas=alphas)
     if cal_idx.numel() == 0 or pred_idx.numel() == 0:
         return diag
@@ -743,11 +734,8 @@ def conftr_loss_mondrian_balanced(
     
 ):
     """
-    Conformal training with *Mondrian* thresholds (per-class tau_k) and the same
-    balanced B_cal / B_pred split you already use.
-    Pass `scores` as log-probs (recommended) or probabilities; be consistent. And an
-    optional exchangeability regularizer that aligns per-batch classwise
-    quantiles (τ_k^g) to the reference batch
+    Conformal training with Mondrian (per-class) thresholds and balanced B_cal / B_pred split.
+    Optional alignment of per-batch class quantiles to the reference batch.
     """
     device = scores.device
     K = num_classes if num_classes is not None else scores.size(1)
@@ -1148,14 +1136,14 @@ class TrainConfig:
     lr: float = 5e-4
     batch_size: int = 124
     weight_decay: float = 5e-4
-    kl_anneal_epochs: int = 5  # unused: beta is constant; kept for API compatibility
+    kl_anneal_epochs: int = 5  # unused
     grad_clip: Optional[float] =  1.0
     lr_gamma: float =  0.5
     lr_patience: int = 4
     min_lr: float = 1e-5
     early_stopping_patience: int = 8
     early_stopping: bool = True
-    val_loss_patience: Optional[int] = None  # stop on validation total loss, counted once the temperature is stable
+    val_loss_patience: Optional[int] = None  # stop on val loss at the final temperature
 
 
 def train_cvae(
@@ -1640,16 +1628,6 @@ def train_cvae(
             else:
                 no_improve_val_true_incl += 1
 
-            #if no_improve_val_true_incl >= true_incl_patience:
-                #model.cover_weight += 1
-            #    no_improve_val_true_incl = 0
-            #    _vprint(
-            #        verbose,
-            #        2,
-            #        f"True inclusion stalled for {true_incl_patience} epochs; "
-            #        f"increasing cover_weight to {model.cover_weight:.2f}"
-            #    )
-
         monitor_cov_stats = val_cov_stats
         monitor_debug = debug_val_conftr
         monitor_source = "validation"
@@ -1781,7 +1759,7 @@ def train_cvae(
                     break
 
         if cfg.val_loss_patience is not None and can_stop_after_temp_stable and 'val_loss' in locals() and np.isfinite(val_loss):
-            # The loss depends on the temperature, so only epochs at the final temperature are compared.
+            # compare only epochs at the final temperature
             if val_loss < best_stable_val_loss - 0.0001 * abs(best_stable_val_loss):
                 best_stable_val_loss = float(val_loss)
                 no_improve_stable_val_loss = 0
@@ -1953,8 +1931,7 @@ class DataPreparation():
                 val_sel = rng_local.choice(pool_indices, size=n_val, replace=False)
                 train_sel = np.setdiff1d(pool_indices, val_sel, assume_unique=False)
                 if test_fraction > 0.0:
-                    # Part of the validation cells becomes an untouched test set: training never reads it.
-                    # A separate generator keeps the training and calibration cells unchanged.
+                    # move part of val to a test set (own RNG)
                     n_test = int(np.floor(n_val * test_fraction))
                     shuffled = np.random.default_rng(124 + 11 + seed_offset).permutation(np.sort(val_sel))
                     self.test_indices = np.sort(shuffled[:n_test]).astype(np.int64)
@@ -2024,11 +2001,7 @@ def _true_class_probs(
     labels: np.ndarray,
     unseen_value: float = 0.0,
 ) -> np.ndarray:
-    """
-    Probability of each cell's true label under a fitted classifier.
-    A label the classifier never saw has no column, so it gets `unseen_value`.
-    Never index with a raw searchsorted result: an unseen label maps to a wrong column or out of bounds.
-    """
+    """Probability of the true label of each cell; unseen labels get unseen_value."""
     cols = np.searchsorted(classes, labels)
     seen = cols < len(classes)
     seen[seen] = classes[cols[seen]] == labels[seen]
@@ -2072,7 +2045,7 @@ def evaluate_latent_logreg(
         clf.fit(latent_np[train_subset], cell_labels[train_subset])
 
         cal_probs = clf.predict_proba(latent_np[cal_indices])
-        # Unseen label in calibration: p = 0, so the score takes its maximum value (1).
+        # unseen label -> max score
         cal_scores = 1.0 - _true_class_probs(cal_probs, clf.classes_, cell_labels[cal_indices])
 
         eval_probs = clf.predict_proba(latent_np[eval_subset])
@@ -2092,7 +2065,7 @@ def evaluate_latent_logreg(
         set_sizes_all_alphas = mask.sum(axis=2)
         size_list = set_sizes_all_alphas.mean(axis=1) 
 
-        # Unseen label in evaluation: NaN compares False, so the cell is never covered.
+        # unseen label -> not covered
         eval_true_probs = _true_class_probs(eval_probs, clf.classes_, cell_labels[eval_subset], unseen_value=np.nan)
         contains_true_all_alphas = eval_true_probs[None, :] >= thresholds[:, None]
         cov_list = contains_true_all_alphas.mean(axis=1)
@@ -2132,7 +2105,7 @@ def evaluate_latent_logreg(
         else:
             _vprint(verbose, 2, "Latent conformal (train ref -> test other) skipped: insufficient samples.")
 
-    # Average over reference tasks (previously only the last task was returned).
+    # mean over reference tasks
     return float(np.mean(task_covgaps)) if task_covgaps else float("nan")
 
 
@@ -2166,8 +2139,8 @@ class Integrator(DataPreparation):
         self.calibration_fraction = calibration_fraction
         self.val_fraction = val_fraction
         self.test_fraction = test_fraction
-        # conformal=False trains the plain cVAE, to measure the cost of the conformal loss.
-        # diagnostics=False drops per-epoch monitoring that training does not need (logistic regression, plots).
+        # conformal=False: plain cVAE
+        # diagnostics=False: no per-epoch monitoring
         self.conformal = conformal
         self.diagnostics = diagnostics
         self.early_stopping = early_stopping
@@ -2268,7 +2241,7 @@ class Integrator(DataPreparation):
                 _vprint(verbosity, 1, f"Current batch size: {self.batch_size}, average cal samples for ref batch {ref_idx}: {cal_samples_av}")
                 if cal_samples_av <= 90:
                     if self.batch_size >= len(train_loader.dataset):
-                        # One mini-batch already holds all training cells: doubling cannot help.
+                        # batch already holds all training cells
                         warnings.warn(
                             f"Reference batch {ref_idx} has only {cal_samples_av:.0f} training cells "
                             f"per mini-batch (target > 90); keeping batch size {self.batch_size}.",
@@ -2378,7 +2351,7 @@ class Integrator(DataPreparation):
             
         self.b_tensor = self.b_tensor.to(self.device, non_blocking=True)
         self.ct_tensor = self.ct_tensor.to(self.device, non_blocking=True)
-        if self.diagnostics:  # only the per-epoch monitoring needs the whole dataset on the device
+        if self.diagnostics:  # monitoring needs the full dataset on the device
             counts_tensor = counts_tensor.to(self.device, non_blocking=True)
 
         train_cvae(

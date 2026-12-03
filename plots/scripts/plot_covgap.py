@@ -25,13 +25,13 @@ from _plotting_common import (
 
 BASENAME = "figure2_covgap"
 
-# CovGap (logreg_covgap) is the largest gap over the nine target coverages, so Figure 2 calls it worst-case.
+# figure 2: max gap over the nine target coverages
 WORST_CASE_LABELS = {
     "title": "Worst-case coverage gap across benchmark tasks",
     "colorbar": "Worst-case coverage gap (target - empirical)",
     "metric": "WorstCovGap",
 }
-# Figure 4 (plot_covgap90.py) reuses this layout for the gap at 90% target coverage only, which is not worst-case.
+# figure 4: gap at 90% only
 COVGAP_LABELS = {
     "title": "Coverage gap across benchmark tasks",
     "colorbar": "Coverage gap (target - empirical)",

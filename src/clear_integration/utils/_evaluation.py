@@ -56,36 +56,11 @@ def evaluate_latent_logreg(
         clf.fit(latent_np[train_subset], cell_labels[train_subset])
 
         cal_probs = clf.predict_proba(latent_np[cal_indices])
-        # Unseen label in calibration: p = 0, so the score takes its maximum value (1).
+        # unseen label -> max score
         cal_scores = 1.0 - _true_class_probs(cal_probs, clf.classes_, cell_labels[cal_indices])
 
         eval_probs = clf.predict_proba(latent_np[eval_subset])
 
-        """ 
-        cov_list = []
-        size_list = []
-        for alpha in alpha_list:
-
-            q_hat = compute_q_hat(cal_scores, alpha)
-            threshold = 1.0 - q_hat
-            
-            try:
-                contains_true = eval_probs[np.arange(eval_subset.size), eval_true_cols] >= threshold
-            except IndexError as e:
-                print(e)
-                print("IndexError in evaluating conformal sets. Check class labels and predictions. Probably some cell-type missing not in the reference batch.")
-                exit(1)
-
-
-            set_sizes = (eval_probs >= threshold).sum(axis=1)
-
-            coverage = float(contains_true.mean())
-            avg_size = float(set_sizes.mean())
-
-            cov_list.append(coverage)
-            size_list.append(avg_size)
-        """
-        
         n_cal = cal_scores.size
         if n_cal == 0:
             q_hats = np.ones_like(alpha_list)
@@ -98,11 +73,11 @@ def evaluate_latent_logreg(
         thresholds = 1.0 - q_hats
 
         mask = eval_probs[None, :, :] >= thresholds[:, None, None]   # (n_alpha, n_eval, n_classes)
-        set_sizes_all_alphas = mask.sum(axis=2)                      # sumamos sobre clases → (n_alpha, n_eval)
+        set_sizes_all_alphas = mask.sum(axis=2)                      # sum over classes -> (n_alpha, n_eval)
         size_list = set_sizes_all_alphas.mean(axis=1) 
 
-        # Calcular la cobertura para todos los alfas de una vez
-        # Unseen label in evaluation: NaN compares False, so the cell is never covered.
+        # coverage for all alphas at once
+        # unseen label -> not covered
         eval_true_probs = _true_class_probs(eval_probs, clf.classes_, cell_labels[eval_subset], unseen_value=np.nan)
         n_eval_unseen = int(np.isnan(eval_true_probs).sum())
         if n_eval_unseen:
@@ -144,7 +119,7 @@ def evaluate_latent_logreg(
         return covgap, details
 
     
-    # : train only on reference batch → validate on remaining batches
+    # train on the reference batch, evaluate on the other batches
     task_covgaps = []
     coverage_details = []
     for idx,(reference_batch_idx, target_batch_idx_list) in enumerate(ref_to_targets_idx.items()):
@@ -171,7 +146,7 @@ def evaluate_latent_logreg(
         else:
             print("Latent conformal (train ref -> test other) skipped: insufficient samples.")
 
-    # Combine reference tasks with the same objective (previously only the last task was kept).
+    # combine reference tasks
     if not task_covgaps:
         covgap = float("nan")
     elif gap_objective == "max":

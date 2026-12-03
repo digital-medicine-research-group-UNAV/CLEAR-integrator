@@ -1,16 +1,13 @@
 #!/usr/bin/env python3
-"""Run all CLEAR experiments on a shared GPU without losing work to an out-of-memory error.
+"""Run the jobs of paper/run_all_jobs.json on the GPU.
 
-The launcher starts a job only when enough GPU memory has stayed free, retries OOM failures
-with --resume, and checks each job's outputs instead of trusting its exit code.
+Starts a job when enough GPU memory is free, retries OOM failures with --resume
+and checks the outputs of each job.
 
-    python3 paper/run_all.py --dry-run       # show the jobs and the GPU state
+    python3 paper/run_all.py --dry-run
     nohup python3 paper/run_all.py > logs/run_all.log 2>&1 &
-    python3 paper/run_all.py --status        # progress of a run
-    python3 paper/run_all.py --verify-only   # check the outputs of every job
-
-It uses only the standard library. Stop it with `kill <pid>`: running jobs are stopped too,
-and the next launch continues them with --resume. See docs/RUN_EXPERIMENTS.md.
+    python3 paper/run_all.py --status
+    python3 paper/run_all.py --verify-only
 """
 from __future__ import annotations
 
@@ -47,7 +44,7 @@ class Job:
     attempts: int = 0
     oom_retries: int = 0
     not_before: float = 0.0  # earliest start time (epoch seconds), set by the OOM backoff
-    peak_mib: int = 0        # largest GPU memory seen for this job, in any attempt
+    peak_mib: int = 0        # peak GPU memory over all attempts
     resume: bool = False
     pgid: int = 0            # process group of the running attempt
     problems: list = field(default_factory=list)
@@ -58,7 +55,7 @@ class Job:
 
 
 def load_experiment(root: Path, job: Job) -> dict:
-    """Merge default_params and the experiment block, as the runners do."""
+    """Merge default_params with the experiment block."""
     data = json.loads((root / "paper" / job.config).read_text())
     merged = dict(data.get("default_params", {}))
     merged.update(data[job.experiment])
@@ -72,7 +69,7 @@ def expected_runs(params: dict) -> int:
 
 
 def verify_job(root: Path, job: Job) -> list[str]:
-    """Return what is missing or wrong in a job's outputs. An empty list means complete."""
+    """Problems in the outputs of a job (empty if complete)."""
     params = load_experiment(root, job)
     output_dir = (root / "paper" / params["output_dir"]).resolve()
     n_runs = expected_runs(params)
@@ -115,7 +112,7 @@ def verify_job(root: Path, job: Job) -> list[str]:
 
 
 def is_oom_failure(problems: list[str], log_path: Path) -> bool:
-    """True only when memory explains every recorded failure, so a retry can help."""
+    """True if every failure was an OOM."""
     failures = [p for p in problems if ": failed" in p]
     if failures:
         return all(OOM_PATTERN.search(p) for p in failures)
@@ -205,7 +202,7 @@ class Launcher:
         return command + ["--resume"] if job.resume else command
 
     def required_mib(self, job: Job) -> int:
-        """Largest memory this job is expected to use, from its own history or from any finished job."""
+        """Expected peak GPU memory of the job."""
         if job.peak_mib:
             return job.peak_mib
         return max([self.args.default_peak_mib] + [j.peak_mib for j in self.jobs if j.status == DONE])
@@ -213,7 +210,7 @@ class Launcher:
     def sample_gpu(self) -> None:
         now = time.time()
         self.free_history.append((now, self.gpu.free_mib()))
-        # Keep one reading older than the window, so a full window is always measurable.
+        # keep one reading older than the window
         while len(self.free_history) > 1 and now - self.free_history[1][0] >= self.args.admission_window:
             self.free_history.popleft()
         usage = self.gpu.used_by_pid()
@@ -224,12 +221,12 @@ class Launcher:
                 job.peak_mib = max(job.peak_mib, current)
 
     def can_admit(self, job: Job) -> bool:
-        """Free memory must have stayed high for the whole window, a single reading proves little."""
+        """True if free memory stayed high for the whole window."""
         if self.free_history[-1][0] - self.free_history[0][0] < self.args.admission_window:
             return False
         lowest_free = min(free for _, free in self.free_history)
         usage = self.gpu.used_by_pid()
-        # Running jobs may still grow up to their expected peak, so keep that memory for them.
+        # reserve memory for running jobs up to their peak
         reserved = 0
         for other in self.jobs:
             if other.key in self.running:
@@ -245,12 +242,12 @@ class Launcher:
         logging.info("START %s attempt %d (expected peak %d MiB) -> %s",
                      job.key, job.attempts, self.required_mib(job), log_path.name)
         with log_path.open("w") as handle:
-            # A new session makes the job its own process group: it lets us attribute GPU memory and stop it.
+            # own process group: track its GPU memory and stop it
             self.running[job.key] = subprocess.Popen(
                 self.command(job), cwd=self.root, stdout=handle, stderr=subprocess.STDOUT, start_new_session=True,
             )
         job.pgid = self.running[job.key].pid
-        self.free_history.clear()  # the new job changes free memory, so the next admission needs a new window
+        self.free_history.clear()  # free memory changed: start a new window
         self.save_state()
 
     def finish(self, job: Job, return_code: int) -> None:

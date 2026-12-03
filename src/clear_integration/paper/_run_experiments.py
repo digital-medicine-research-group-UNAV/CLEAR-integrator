@@ -1,8 +1,5 @@
 #!/usr/bin/env python
-"""
-Compare multiple batch integration strategies (scANVI, ComBat, Scanorama, scVI, Harmony, Fountain)
-on the MB_processed dataset and export the learned embeddings for downstream analysis.
-"""
+"""Benchmark CLEAR against other batch integration methods."""
 
 from __future__ import annotations
 
@@ -30,12 +27,10 @@ from anndata.io import read_csv, read_loom, read_text, read_elem
 from anndata.abc import CSRDataset, CSCDataset
 
 
-# Keep JAX from preallocating most GPU memory when metrics run after PyTorch models.
+# don't let JAX preallocate GPU memory
 os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
-# Reduce fragmentation: the GPU is shared, so a large allocation may fail even with enough free memory.
+# reduce GPU memory fragmentation
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
-#os.environ.setdefault("JAX_PLATFORMS", "cpu")
-#os.environ.setdefault("JAX_PLATFORM_NAME", "cpu")
 
 import numpy as np
 import pandas as pd
@@ -66,11 +61,10 @@ warnings.filterwarnings("ignore", category=FutureWarning, module="anndata")
 
 TRAINING_LOGREG_TARGET_COVERAGE = 0.90
 
-# Fraction of the validation cells kept as the final test set, the same for all methods.
+# fraction of validation cells used as test set
 EVALUATION_TEST_FRACTION = 0.5
 
-# Neighbours of the graph used by kbet_per_label (the value of the scib-metrics Benchmarker).
-# paper/recompute_kbet.py uses the same value.
+# neighbours for kbet_per_label
 KBET_N_NEIGHBORS = 90
 
 
@@ -79,30 +73,25 @@ class IntegrationConfig:
     """Runtime configuration for the integration comparison."""
     
     description: str = "Batch integration experiment"
-    data_path: Path = None #Path(__file__).resolve().parents[2] / "data" / "diabetic-kidney-disease_processed.h5ad"
-    output_dir: Path = None#Path(__file__).resolve().parent / "embeddings"
+    data_path: Path = None
+    output_dir: Path = None
     subset_max_cells: Optional[int] = 0
-    methods: tuple[str, ...] = None #("scanvi", "combat", "scanorama", "scvi", "harmony", "conftr")
+    methods: tuple[str, ...] = None
     seed: int = 123
     n_repetitions: int = 1
     hyperparams: Dict[str, Any] = field(default_factory=dict)
     min_cells_per_type: int = 300
     min_ref_cells_per_type: int = 10
     n_top_genes: int = 4000
-    cell_type_col: str = None #"cell_type"
+    cell_type_col: str = None
     reference_dictionary: Dict[str, List[str]] = field(default_factory=dict)
-    #reference_dictionary: Dict[str, List[str]] =field(default_factory=lambda:  {"healthy_6": ["control_1", "control_2", "control_3", "healthy_4", "healthy_5", 'diabetic_2', 'diabetic_3','diabetic_4', 'diabetic_5']})  #field(default_factory=lambda: {"10x 5' v1": ["10x 3' v3"]})
-    batch_key: str = "batch" #"assay" #"batch"
+    batch_key: str = "batch"
     counts_layer: str = "counts"
     lognorm_layer: str = "lognorm_gaussian"
  
     ref_batch: str = field(init=False)
     batches: List[str] = field(init=False)
 
-    #ref_batch: str = next(iter(reference_dictionary))
-    #batches: list = reference_dictionary[ref_batch]
-    #batches_filter: #Optional[Iterable[str]] = field(default_factory=lambda:batches) #["10X", "snATAC"]
-    
     beta : float = None
     epochs_CG_start : int = None
     conf_T_init : float = None
@@ -114,7 +103,7 @@ class IntegrationConfig:
     metrics_batch_size: int = 256
     
     pca_components: int = 50
-    # Used by the performance benchmark (paper/run_performance.py); defaults keep the paper behaviour.
+    # performance benchmark options
     conftr_conformal: bool = True
     conftr_diagnostics: bool = True
     conftr_fixed_epochs: Optional[int] = None
@@ -139,11 +128,11 @@ class IntegrationConfig:
     
 
     # Evaluation metrics
-    metrics_k: int = 30                 # vecinos kNN para métricas locales (LISI/kBET/ASW)
-    metrics_compute: bool = True        # calcula métricas al final
+    metrics_k: int = 30                 # kNN neighbours for local metrics (LISI/kBET/ASW)
+    metrics_compute: bool = True        # compute metrics at the end
     metrics_compute_scib: bool = True
     metrics_compute_logreg: bool = True
-    metrics_compute_pcr: bool = True    # calcula PCR (requiere una representación "pre")
+    metrics_compute_pcr: bool = True    # compute PCR (needs a "pre" representation)
     metrics_isolated_labels: bool = True
     metrics_neighbors_backend: str = "jax"  # "jax" or "pynndescent"
     metrics_output_csv: str = "integration_metrics.csv"
@@ -158,8 +147,6 @@ class IntegrationConfig:
         self.output_dir.mkdir(parents=True, exist_ok=True)
         if self.preprocess_cache_dir is not None:
             self.preprocess_cache_dir = Path(self.preprocess_cache_dir).expanduser()
-    #    if self.batches_filter is not None:
-    #        self.batches_filter = tuple(sorted(self.batches_filter))
         self.methods = tuple(self.methods)
         self.ref_batch = next(iter(self.reference_dictionary))
         self.batches = self.reference_dictionary[self.ref_batch] + [self.ref_batch]
@@ -322,7 +309,7 @@ def method_embedding_path(config: IntegrationConfig, method: str, run_name: Opti
 
 
 def _release_gpu_memory() -> None:
-    """Return cached GPU memory to the driver so other users and later methods can use it."""
+    """Free cached GPU memory."""
     gc.collect()
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
@@ -406,13 +393,9 @@ def load_and_prepare_data_cached(config: IntegrationConfig) -> sc.AnnData:
 
 
 def _as_scalar(x) -> float:
-    """
-    Convierte x (float/int/ndarray/list/tuple/dict anidado) en un float escalar
-    tomando la media (nanmean) de todos los valores numéricos contenidos.
-    Si no hay ningún número, devuelve NaN.
-    """
+    """Mean (nanmean) of all numbers in x (scalar, array, list, tuple or nested dict). NaN if none."""
     def _iter_nums(v):
-        # Escalar numérico (numpy o python)
+        # numeric scalar (numpy or python)
         if isinstance(v, numbers.Number) or (isinstance(v, np.ndarray) and v.ndim == 0 and np.issubdtype(v.dtype, np.number)):
             yield float(v)
             return
@@ -423,24 +406,24 @@ def _as_scalar(x) -> float:
                 for y in v.ravel():
                     yield float(y)
             else:
-                # dtype no numérico → ignorar
+                # non-numeric dtype -> skip
                 return
-        # mapping (dict-like): recorrer valores
+        # mapping: iterate over values
         elif isinstance(v, Mapping):
             for y in v.values():
                 yield from _iter_nums(y)
-        # secuencias (lista/tupla), pero no tratar str/bytes como secuencia numérica
+        # list/tuple, but not str/bytes
         elif isinstance(v, Sequence) and not isinstance(v, (str, bytes, bytearray)):
             for y in v:
                 yield from _iter_nums(y)
-        # cualquier otro tipo: ignorar
+        # any other type: skip
 
     vals = list(_iter_nums(x))
     return float(np.nan) if len(vals) == 0 else float(np.nanmean(vals))
 
 
 def _onehot_float32(vec) -> np.ndarray:
-    """One-hot (float32) para covariables categóricas."""
+    """One-hot (float32) for categorical covariates."""
     return pd.get_dummies(pd.Series(vec), drop_first=False, dtype=np.float32).to_numpy()
 
 def set_global_seeds(seed: int) -> None:
@@ -453,12 +436,7 @@ def set_global_seeds(seed: int) -> None:
 
 
 def filter_rare_reference_types(adata: sc.AnnData, config: IntegrationConfig) -> sc.AnnData:
-    """Keep cell types with enough cells in every reference batch.
-
-    min_cells_per_type counts cells across all batches, so a type can pass it with almost no reference
-    cells. The post hoc classifier and its calibration use reference cells only, so such a type may be
-    missing from them.
-    """
+    """Keep cell types with at least min_ref_cells_per_type cells in every reference batch."""
     if config.min_ref_cells_per_type <= 0:
         return adata
     cell_types = adata.obs[config.cell_type_col].astype(str)
@@ -573,8 +551,6 @@ def load_and_prepare_data(config: IntegrationConfig) -> sc.AnnData:
     sc.pp.log1p(temp)
     adata.layers[config.lognorm_layer] = temp.X.astype(np.float32, copy=True)
     adata.X = adata.layers[config.lognorm_layer].astype(np.float32, copy=True)
-
-    #logging.info(    "Dataset ready: %d cells × %d features | batches=%s",    adata.n_obs,    adata.n_vars,    ", ".join(adata.obs[config.batch_key].cat.categories))
 
     return adata
 
@@ -709,13 +685,13 @@ def run_harmony(adata: sc.AnnData, config: IntegrationConfig) -> np.ndarray:
     return adata_harmony.obsm["X_pca_harmony"].astype(np.float32)
 
 def run_fastmnn(adata: sc.AnnData, config: IntegrationConfig) -> np.ndarray:
-    """Official batchelor::fastMNN, run in the isolated R environment of envs/fastmnn."""
+    """batchelor::fastMNN in the envs/fastmnn R environment."""
     logging.info("Running FastMNN integration")
     project_root = Path(__file__).resolve().parents[3]
     diagnostics_dir = config.output_dir / f"fastmnn_diagnostics_seed{config.seed}"
     diagnostics_dir.mkdir(parents=True, exist_ok=True)
 
-    # Cells-by-genes CSR holds the same arrays as the genes-by-cells CSC that R expects.
+    # CSR cells x genes = CSC genes x cells for R
     expression = sparse.csr_matrix(adata.layers[config.lognorm_layer], dtype=np.float32)
     expression.sort_indices()
     with tempfile.TemporaryDirectory(dir=config.output_dir, prefix=".fastmnn_") as temp_dir:
@@ -729,7 +705,7 @@ def run_fastmnn(adata: sc.AnnData, config: IntegrationConfig) -> np.ndarray:
         )
         del expression
 
-        # Runners usually start inside `pixi run`: drop its variables so R gets its own environment.
+        # drop pixi/conda variables so R uses its own environment
         r_env = {k: v for k, v in os.environ.items() if not k.startswith(("PIXI_", "CONDA_"))}
         subprocess.run(
             [
@@ -755,7 +731,7 @@ def run_conftr(adata: sc.AnnData, config: IntegrationConfig) -> np.ndarray:
     train_cvae_epochs_default = 350
     train_cvae_lr_default = 5e-4
     train_cvae_kl_anneal_epochs_default = 1
-    train_cvae_batch_size_default = config.conftr_batch_size or config.batch_size #512
+    train_cvae_batch_size_default = config.conftr_batch_size or config.batch_size
     calibration_fraction_default = 0.35  # Set >0 to hold out a calibration set (e.g., 0.4)
     build_data_val_fraction_default = 0.2
 
@@ -777,14 +753,6 @@ def run_conftr(adata: sc.AnnData, config: IntegrationConfig) -> np.ndarray:
 
     cell_types = adata.obs[config.cell_type_col].astype(str).unique().tolist() #list of cell types
     
-    #target_coverage = [0.90,0.80, 0.70]
-    #alpha_list = [0.1, 0.2] #[1.0 - c for c in target_coverage]
-
-
-    #print("batches:", config.batches)
-    #print("batch_key:", config.batch_key)
-    #print("len batches:", len(config.batches))
-
     model, counts_tensor = integrador.train_cvae_on_counts(
             model_matrix,
             df_obs=adata.obs,
@@ -799,10 +767,6 @@ def run_conftr(adata: sc.AnnData, config: IntegrationConfig) -> np.ndarray:
             conf_T_max_decay = config.conf_T_max_decay,
             lambda_size  = config.lambda_size,
             gamma_tau_align = config.gamma_tau_align,
-            #alpha_list=[0.1, 0.4, 0.7],
-            #alpha_objective="mean_max",
-            #coverage_gap_target=0.01,
-            #alpha_max_weight = 0.1
         )  
 
     if config.conftr_diagnostics:
@@ -814,7 +778,7 @@ def run_conftr(adata: sc.AnnData, config: IntegrationConfig) -> np.ndarray:
 
     model.eval()
     with torch.no_grad():
-        # Encode/decode in chunks to avoid CUDA OOM on large datasets.
+        # chunks to avoid CUDA OOM
         chunk_size = 8192
         mu_chunks, logvar_chunks, recon_chunks = [], [], []
         for start in range(0, counts_tensor.shape[0], chunk_size):
@@ -1015,7 +979,7 @@ def export_results(
     config: IntegrationConfig,
     umap_embeddings: Optional[Mapping[str, np.ndarray]] = None,
     umap_figures: Optional[Mapping[str, str]] = None,
-    metrics: Optional[pd.DataFrame] = None,   # <--- NUEVO
+    metrics: Optional[pd.DataFrame] = None,
     run_name: Optional[str] = None,
 ) -> Path:
     
@@ -1034,7 +998,7 @@ def export_results(
     if umap_figures:
         output_adata.uns["integration_umap_figures"] = dict(umap_figures)
 
-    # --- NUEVO: métricas en .uns (JSON-izable) ---
+    # metrics in .uns
     if metrics is not None:
         output_adata.uns["integration_metrics"] = _metrics_df_to_uns_dict(metrics)
 
@@ -1053,12 +1017,9 @@ def export_results(
 
 
 def get_pre_integration_representation(adata: sc.AnnData, config: IntegrationConfig) -> np.ndarray:
-    """
-    Construye una representación PRE-integración (PCA sobre la capa log-normalizada)
-    para comparar con los embeddings integrados mediante PCR.
-    """
+    """PCA of the log-normalized layer, as pre-integration representation for PCR."""
     ad = adata.copy()
-    # Garantiza que trabajamos con la capa log-normalizada que ya creas en load_and_prepare_data
+    # log-normalized layer from load_and_prepare_data
     ad.X = ad.layers[config.lognorm_layer].astype(np.float32, copy=True)
     sc.pp.pca(ad, n_comps=config.pca_components, svd_solver="arpack")
     return ad.obsm["X_pca"][:, : config.pca_components].astype(np.float32)
@@ -1074,10 +1035,7 @@ def compute_integration_metrics(
     ct_array: np.ndarray,
     ref_to_targets_idx: Dict[int, List[int]]
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """
-    Calcula métricas scIB/scib-metrics para cada embedding en 'embeddings'.
-    Devuelve un DataFrame indexado por método y guarda un CSV con los resultados.
-    """
+    """scIB metrics and coverage for each embedding. Returns (metrics, coverage) and saves a CSV."""
 
     batches_codes = b_array.astype(int)
     labels_codes = ct_array.astype(int)
@@ -1086,10 +1044,10 @@ def compute_integration_metrics(
     labels  = base_adata.obs[config.cell_type_col].astype(str).to_numpy()
 
     train_idx = np.asarray(train_loader.dataset.indices, dtype=int) if train_loader is not None else None
-    # Coverage is evaluated only on the test cells, which CLEAR training never reads.
+    # coverage only on test cells
     val_idx = np.asarray(test_indices, dtype=int) if test_indices is not None else None
     
-    # PRE: representación previa a la integración (para PCR), si procede
+    # pre-integration representation for PCR
     pre_rep = None
     if config.metrics_compute_pcr:
         pre_rep = get_pre_integration_representation(base_adata, config)
@@ -1114,9 +1072,7 @@ def compute_integration_metrics(
                 )
 
             nn = _neighbors(config.metrics_k)
-            # kBET as scIB defines it: per cell type, then averaged; higher is better. kbet_per_label uses up to 70
-            # neighbours per cell type, so it gets its own graph. sm.kbet returns (acceptance rate, per-cell
-            # statistics, per-cell p-values), and _as_scalar averaged all of them, which is not kBET.
+            # kBET per cell type (scIB), own neighbour graph
             nn_kbet = _neighbors(KBET_N_NEIGHBORS)
 
             cluster_scores = sm.nmi_ari_cluster_labels_leiden(
@@ -1146,7 +1102,7 @@ def compute_integration_metrics(
         row["logreg_avg_size"] = np.nan
         if config.metrics_compute_logreg and cal_indices is not None and train_idx is not None and val_idx is not None:
             try:
-                # Comprobación básica de rangos
+                # basic range check
 
                 target_coverage = [0.90, 0.80, 0.70, 0.60, 0.50, 0.40, 0.30, 0.20, 0.10]
                 alpha_list = [1.0 - c for c in target_coverage]
@@ -1163,7 +1119,6 @@ def compute_integration_metrics(
                     return_details=True,
                 )
 
-                #print(covgap)
                 covgap = logreg_eval["covgap"]
                 row["logreg_covgap"] = _as_scalar(covgap)
                 method_coverage_rows = logreg_eval.get("coverage", [])
@@ -1194,34 +1149,33 @@ def compute_integration_metrics(
 
 
         # 5) PCR (batch variance reduction PRE vs POST)
-        row["PCR"] = np.nan  # valor por defecto si no aplica o falla
+        row["PCR"] = np.nan  # default if not applicable or failed
         if pre_rep is not None and config.metrics_compute_pcr:
             try:
                
 
-                # Asegura tipos numéricos
+                # numeric types
                 X_pre  = np.asarray(pre_rep, dtype=np.float32)
                 X_post = np.asarray(X,        dtype=np.float32)
 
-                # Vector 1D de códigos de batch (categoría -> int)
+                # 1D batch codes (category -> int)
                 batch_codes = pd.Categorical(batches).codes.astype(np.int32)
 
-                # Filtra posibles -1 (NaN) en batch
+                # drop -1 (NaN) batch codes
                 valid = batch_codes >= 0
                 X_pre_sub  = X_pre[valid]
                 X_post_sub = X_post[valid]
                 cov_sub    = batch_codes[valid]
 
-                # Si solo queda un batch, PCR no tiene sentido
+                # PCR needs more than one batch
                 if pd.Series(cov_sub).nunique(dropna=True) > 1:
                     pcr_val = pcr_comparison(
                         X_pre_sub,
                         X_post_sub,
-                        covariate=cov_sub,   # vector 1D
-                        categorical=True,    # que scib-metrics haga el one-hot
+                        covariate=cov_sub,   # 1D vector
+                        categorical=True,    # scib-metrics does the one-hot
                         scale=True,
                     )
-                    # <- AQUÍ va exactamente lo que preguntabas:
                     row["PCR"] = _as_scalar(pcr_val)
             except Exception as e:
                 logging.warning("PCR failed for %s: %s", method, e)
@@ -1232,7 +1186,7 @@ def compute_integration_metrics(
     df = pd.DataFrame(rows).set_index("method").sort_index()
     coverage_df = pd.DataFrame(coverage_rows)
 
-    # Guarda CSV con resultados
+    # save results CSV
     csv_path = Path(config.output_dir) / config.metrics_output_csv
     df.to_csv(csv_path, float_format="%.6f")
     logging.info("Saved metrics table to %s", csv_path)
@@ -1373,22 +1327,21 @@ def save_embeddings_to_adata(
     embeddings: dict[str, np.ndarray],
     out_path: str | Path,
     *,
-    prefix: str = "X_",           # nombre en .obsm => X_<método>
-    float_dtype = np.float32,     # reduce tamaño de archivo
-    umaps: dict[str, np.ndarray] | None = None,  # opcional: UMAPs por método
+    prefix: str = "X_",           # .obsm key: X_<method>
+    float_dtype = np.float32,     # smaller file
+    umaps: dict[str, np.ndarray] | None = None,  # optional UMAPs per method
 ) -> Path:
     """
-    Inserta cada embedding en adata.obsm[f'{prefix}{method}'] y guarda un .h5ad.
+    Add each embedding to adata.obsm[f'{prefix}{method}'] and save an .h5ad.
 
     Parameters
     ----------
-    adata : AnnData base (no se modifica in-place; se copia para guardar)
+    adata : base AnnData (copied, not modified)
     embeddings : dict {method -> (n_cells, d)}
-    out_path : ruta del .h5ad de salida
-    prefix : prefijo para las claves en .obsm (por defecto "X_")
-    float_dtype : dtype al guardar las matrices (p.ej. np.float32)
-    umaps : opcional dict {method -> (n_cells, 2)} para guardar proyecciones UMAP
-            como .obsm[f'X_umap_{method}']
+    out_path : output .h5ad path
+    prefix : .obsm key prefix (default "X_")
+    float_dtype : dtype of the saved matrices (e.g. np.float32)
+    umaps : optional dict {method -> (n_cells, 2)}, saved as .obsm[f'X_umap_{method}']
     """
     out_path = Path(out_path)
     ad = adata.copy()
@@ -1409,17 +1362,17 @@ def save_embeddings_to_adata(
         ad.obsm[key] = X.astype(float_dtype, copy=False)
         saved.append(key)
 
-        # UMAP opcional
+        # optional UMAP
         if umaps is not None and method in umaps:
             U = np.asarray(umaps[method])
             if U.shape[0] != ad.n_obs or U.shape[1] != 2:
                 raise ValueError(f"[{method}] UMAP debe ser (n_cells, 2); got {U.shape}")
             ad.obsm[f"X_umap_{method}"] = U.astype(float_dtype, copy=False)
 
-    # Metadatos mínimos para saber qué se guardó
+    # minimal metadata
     ad.uns.setdefault("saved_embeddings", saved)
 
-    # Guardar comprimido
+    # save compressed
     ad.write(out_path, compression="gzip")
     return out_path
 
@@ -1774,7 +1727,7 @@ def collect_run_problems(
     metrics_tables: Sequence[pd.DataFrame],
     config: IntegrationConfig,
 ) -> List[str]:
-    """Everything that went wrong in an experiment, including failures the run survived."""
+    """List the failures of an experiment."""
     problems = []
     for run_name, run_state in manifest.get("runs", {}).items():
         if run_state.get("status") != "done":

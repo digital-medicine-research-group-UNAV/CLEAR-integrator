@@ -1,13 +1,7 @@
 #!/usr/bin/env python
-"""Write the ten supplementary result tables (one per benchmark task) as LaTeX.
+"""LaTeX tables of the benchmark results, one per task.
 
-The values come from load_metric_table, the loader of Figures 2-4, so the tables and the figures use the same
-runs: means over the five repetitions of metrics_summary_*.csv, with kBET replaced by the kbet_per_label value of
-paper/recompute_kbet.py. WorstCovGap is the CovGap column: for each repetition, the largest gap
-(target - empirical coverage) over the nine target coverages 0.9, 0.8, ..., 0.1, then averaged.
-
-Bold: the highest value of each metric column at the printed precision (every metric is higher-is-better), and
-every WorstCovGap <= 0.01. The output is a separate file to paste into the supplementary material.
+Same data as figures 2-4 (load_metric_table). Bold: best value per column and WorstCovGap <= 0.01.
 """
 
 from __future__ import annotations
@@ -27,11 +21,11 @@ from _plotting_common import (
 OUTPUT = CLEAR_DIR / "plots" / "latex" / "supplementary_results_tables.tex"
 SOURCE_CSV = CLEAR_DIR / "plots" / "results" / "supplementary_results_tables_source_data.csv"
 
-# Column order of the tables already in the supplementary material.
+# column order
 METRIC_COLUMNS = ["iLISI", "cLISI", "kBET", "ASW-L", "ASW-B", "GC", "NMI", "ARI", "IsLa"]
 COVGAP_HEADER = "WorstCovGap"
 
-# Captions and labels of the existing tables, so that the \ref commands of the manuscript keep working.
+# captions and labels
 TABLE_META = {
     "MB-assay": ("Results for MB-assay integration challenge.", "tab:MB-assay"),
     "ATAC-assay": ("Results for ATAC-assay integration challenge.", "tab:ATAC-assay"),

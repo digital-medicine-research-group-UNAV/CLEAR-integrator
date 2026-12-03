@@ -1,13 +1,8 @@
 #!/usr/bin/env python3
-"""Runtime and memory benchmark of all integration methods, one measurement at a time.
-
-Run it apart from the experiments: timings taken next to other jobs are not comparable.
+"""Runtime and memory benchmark, one measurement at a time. Do not run it next to other jobs.
 
     python3 paper/run_performance.py --dry-run
     nohup python3 paper/run_performance.py > logs/run_performance.log 2>&1 &
-
-It uses only the standard library. Finished measurements are skipped on restart, so `kill <pid>` and
-launching again is safe. See the runtime and memory section of docs/RUN_EXPERIMENTS.md for the design.
 """
 from __future__ import annotations
 
@@ -27,7 +22,7 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-# One task per dataset, from small to large: real datasets give the size range.
+# one task per dataset, small to large
 TASKS = [
     ("mb-config.json", "experimento-batch-coverage"),
     ("kidsney-config.json", "experimento-batch-coverage"),
@@ -51,7 +46,7 @@ def gpu_state() -> tuple[int, float]:
 
 
 def wait_for_quiet_gpu(args: argparse.Namespace) -> bool:
-    """Wait until other jobs leave the GPU mostly idle. Returns False if the wait ran out."""
+    """Wait for an idle GPU. False on timeout."""
     deadline = time.time() + args.max_wait_minutes * 60
     quiet_since = None
     while time.time() < deadline:
@@ -72,7 +67,7 @@ def wait_for_quiet_gpu(args: argparse.Namespace) -> bool:
 
 
 def plan(args: argparse.Namespace) -> list[tuple[str, str, str, int]]:
-    """All measurements. Method order is shuffled in each repetition, so a slow period hits no method on purpose."""
+    """All measurements, method order shuffled per repetition."""
     tasks = [t for t in TASKS if not args.tasks or Path(t[0]).stem.split("-")[0] in args.tasks]
     methods = args.methods or METHODS
     jobs = []
