@@ -1,0 +1,18 @@
+# Isolated R environment for FastMNN (batchelor). It is separate from the shared
+# estancia/scripts/pixi.toml on purpose: a compiler added to that environment once broke JAX.
+[workspace]
+name = "clear-fastmnn"
+channels = ["conda-forge", "bioconda"]
+platforms = ["linux-64"]
+version = "0.1.0"
+
+[dependencies]
+r-base = "4.5.*"
+bioconductor-batchelor = "*"
+bioconductor-singlecellexperiment = "*"
+bioconductor-summarizedexperiment = "*"
+bioconductor-s4vectors = "*"
+bioconductor-biocparallel = "*"
+bioconductor-biocsingular = "*"
+bioconductor-biocneighbors = "*"
+r-matrix = "*"

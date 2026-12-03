@@ -4,6 +4,7 @@
     "n_repetitions": 5,
     "seed": 42,
     "min_cells_per_type": 400,
+    "min_ref_cells_per_type": 10,
     "n_top_genes": 3000,
     "data_path": "../data/immune_processed.h5ad",
     "hyperparams": {
@@ -28,14 +29,23 @@
       "batch_size": [
         1024
       ]
-    }
+    },
+    "conftr_fixed_epochs": 350
   },
   "experimento-batch-coverage": {
     "description": "base",
     "output_dir": "../results/immune/experimento-batch-coverage",
     "batch_key": "batch",
     "cell_type_col": "cell_type",
-    "methods": ["scvi","scanvi", "combat","scanorama", "conftr", "harmony"],
+    "methods": [
+      "scvi",
+      "scanvi",
+      "combat",
+      "scanorama",
+      "conftr",
+      "harmony",
+      "fastmnn"
+    ],
     "reference_dictionary": {
       "D496": [
         "D496",
@@ -58,7 +68,15 @@
     "output_dir": "../results/immune/experimento-assay-coverage",
     "batch_key": "assay",
     "cell_type_col": "cell_type",
-    "methods": ["scvi","scanvi", "combat","scanorama", "conftr", "harmony"],
+    "methods": [
+      "scvi",
+      "scanvi",
+      "combat",
+      "scanorama",
+      "conftr",
+      "harmony",
+      "fastmnn"
+    ],
     "reference_dictionary": {
       "10x 3' v3": [
         "10x 3' v3",
@@ -72,7 +90,15 @@
     "output_dir": "../results/immune/experimento-development-coverage",
     "batch_key": "development_stage",
     "cell_type_col": "cell_type",
-    "methods": ["scvi","scanvi", "combat","scanorama", "conftr", "harmony"],
+    "methods": [
+      "scvi",
+      "scanvi",
+      "combat",
+      "scanorama",
+      "conftr",
+      "harmony",
+      "fastmnn"
+    ],
     "reference_dictionary": {
       "sixth decade human stage": [
         "sixth decade human stage",
@@ -82,5 +108,3 @@
     }
   }
 }
-
-
