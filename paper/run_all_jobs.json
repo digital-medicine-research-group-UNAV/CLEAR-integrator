@@ -1,0 +1,24 @@
+{
+  "benchmark_args": ["--metrics-neighbors-backend", "pynndescent"],
+  "annotation_args": ["--set-methods", "aps_mondrian"],
+  "jobs": [
+    {"runner": "benchmark",  "config": "mb-config.json",      "experiment": "experimento-batch-coverage"},
+    {"runner": "annotation", "config": "mb-config.json",      "experiment": "experimento-batch-annotation"},
+    {"runner": "annotation", "config": "kidsney-config.json", "experiment": "experimento-assay-annotation"},
+    {"runner": "benchmark",  "config": "kidsney-config-hyperparams.json", "experiment": "pruebas-beta"},
+    {"runner": "benchmark",  "config": "kidsney-config-hyperparams.json", "experiment": "pruebas-CG_start"},
+    {"runner": "benchmark",  "config": "kidsney-config-hyperparams.json", "experiment": "pruebas-lambda"},
+    {"runner": "benchmark",  "config": "kidsney-config-hyperparams.json", "experiment": "pruebas-gamma"},
+    {"runner": "benchmark",  "config": "kidsney-config-hyperparams.json", "experiment": "pruebas-batch-size"},
+    {"runner": "annotation", "config": "gexV9-config.json",   "experiment": "experimento-batch-annotation"},
+    {"runner": "benchmark",  "config": "kidsney-config.json", "experiment": "experimento-batch-coverage"},
+    {"runner": "benchmark",  "config": "kidsney-config.json", "experiment": "experimento-assay-coverage"},
+    {"runner": "benchmark",  "config": "atac-config.json",    "experiment": "experimento-batch-coverage"},
+    {"runner": "benchmark",  "config": "gexV9-config.json",   "experiment": "experimento-development-coverage"},
+    {"runner": "benchmark",  "config": "gexV9-config.json",   "experiment": "experimento-batch-coverage"},
+    {"runner": "benchmark",  "config": "hypo-config.json",    "experiment": "experimento-assay-coverage"},
+    {"runner": "benchmark",  "config": "immune-config.json",  "experiment": "experimento-batch-coverage"},
+    {"runner": "benchmark",  "config": "immune-config.json",  "experiment": "experimento-assay-coverage"},
+    {"runner": "benchmark",  "config": "immune-config.json",  "experiment": "experimento-development-coverage"}
+  ]
+}

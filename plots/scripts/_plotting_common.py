@@ -19,9 +19,10 @@ RESULTS_DIR = CLEAR_DIR / "results"
 OUTDIR = CLEAR_DIR / "plots" / "results"
 VALID_COVGAP_THRESHOLD = 0.01
 
-METHOD_ORDER = ["combat", "harmony", "scanorama", "scanvi", "scvi", "conftr"]
+METHOD_ORDER = ["combat", "fastmnn", "harmony", "scanorama", "scanvi", "scvi", "conftr"]
 METHOD_LABELS = {
     "combat": "Combat",
+    "fastmnn": "FastMNN",
     "harmony": "Harmony",
     "scanorama": "Scanorama",
     "scanvi": "scANVI",
@@ -30,6 +31,7 @@ METHOD_LABELS = {
 }
 METHOD_COLORS_COVGAP = {
     "combat": "#8A8F98",
+    "fastmnn": "#9C755F",
     "harmony": "#4E79A7",
     "scanorama": "#59A14F",
     "scanvi": "#B07AA1",
@@ -38,6 +40,7 @@ METHOD_COLORS_COVGAP = {
 }
 METHOD_COLORS_RANK = {
     "Combat": "#377EB8",
+    "FastMNN": "#17A2B8",
     "Harmony": "#FF7F00",
     "Scanorama": "#4DAF4A",
     "scANVI": "#984EA3",
@@ -108,6 +111,7 @@ def configure_matplotlib(kind: str) -> None:
             "font.size": 8.2,
             "axes.titlesize": 9.5,
             "axes.labelsize": 8.8,
+            "axes.labelweight": "normal",
             "axes.linewidth": 0.65,
             "axes.edgecolor": "#222222",
             "xtick.labelsize": 7.7,
@@ -210,12 +214,34 @@ def _read_metrics(path: Path, source: str) -> pd.DataFrame:
     return metrics.rename(columns=METRIC_RENAMES)
 
 
+# kBET recomputed with kbet_per_label by paper/recompute_kbet.py (mean over cell types of the acceptance rate,
+# higher is better). The "kBET" of metrics_summary is the mean of all the numbers returned by scib_metrics.kbet,
+# which is not kBET: it is kept as kBET_legacy and never used in figures or tables.
+KBET_SUMMARY_NAME = "kbet_per_label_summary.csv"
+
+
+def merge_kbet_per_label(metrics: pd.DataFrame, item: LoadedExperiment, expected_runs: int = 5) -> pd.DataFrame:
+    metrics = metrics.rename(columns={"kBET": "kBET_legacy"})
+    path = item.output_dir / KBET_SUMMARY_NAME
+    if not path.exists():
+        raise FileNotFoundError(f"{item.task}: missing {path}; run paper/recompute_kbet.py first.")
+    kbet = pd.read_csv(path)
+    kbet = kbet[kbet["variant"] == item.experiment_name].set_index("method")
+    keys = metrics["method"].astype(str).str.lower()
+    incomplete = sorted(k for k in set(keys) & set(METHOD_ORDER) if kbet["n_runs"].get(k, 0) != expected_runs)
+    if incomplete:
+        raise ValueError(f"{item.task}: kBET per label has not {expected_runs} runs for {', '.join(incomplete)}")
+    metrics["kBET"] = keys.map(kbet["kBET_mean"]).to_numpy()
+    metrics["kBET_std"] = keys.map(kbet["kBET_std"]).to_numpy()
+    return metrics
+
+
 def load_metric_table(require_covgap: bool = False) -> tuple[pd.DataFrame, list[LoadedExperiment], list[str]]:
     loaded, warnings = discover_expected_experiments()
     frames: list[pd.DataFrame] = []
 
     for item in loaded:
-        metrics = _read_metrics(item.metrics_path, item.metric_source)
+        metrics = merge_kbet_per_label(_read_metrics(item.metrics_path, item.metric_source), item)
         if require_covgap and "CovGap" not in metrics.columns:
             raise ValueError(f"{item.metrics_path} is missing required metric: CovGap")
 

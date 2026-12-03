@@ -20,6 +20,12 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Mapping, Optional
 
+import gc
+import os
+
+# Reduce fragmentation: the GPU is shared, so a large allocation may fail even with enough free memory.
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
 if str(SRC) not in sys.path:
@@ -219,10 +225,17 @@ ANNOTATION_EXTRA_KEYS = {
     "target_coverage",
     "annotation_schemes",
     "set_methods",
+    "exclude_calibration_from_integration",
+    "save_candidate_scores",
 }
 
 SUPPORTED_SCHEMES = ("simple", "semi_supervised")
-SUPPORTED_SET_METHODS = ("threshold", "mondrian", "aps", "aps_mondrian")
+DEFAULT_SET_METHODS = ("threshold", "mondrian", "aps", "aps_mondrian")
+# Randomized APS (Romano et al., 2020): the score of label c is the mass of the labels ranked above c plus
+# u * pi_c, with u ~ U(0, 1) drawn once per cell. Coverage is close to exact and sets can be empty;
+# "_nonempty" also keeps the arg-max. Only run when requested: the default methods stay the four above.
+RANDOMIZED_SET_METHODS = ("aps_randomized", "aps_mondrian_randomized", "aps_mondrian_randomized_nonempty")
+SUPPORTED_SET_METHODS = DEFAULT_SET_METHODS + RANDOMIZED_SET_METHODS
 
 
 @dataclass
@@ -237,8 +250,17 @@ class AnnotationConfig:
     set_methods: tuple[str, ...] = field(
         default_factory=lambda: ("threshold", "mondrian", "aps", "aps_mondrian")
     )
+    # True: CLEAR integrates only the cells that train the classifier (ref_train and target_fit). The cells that
+    # calibrate (ref_cal, target_cal) or are evaluated (target_unknown) never enter the integration.
+    # False keeps the original behavior, in which CLEAR also integrates ref_cal and target_cal.
+    exclude_calibration_from_integration: bool = False
+    # True: save the candidate-conditioned score matrices of the calibration and evaluated cells (one .npz per
+    # scheme), so that other set rules can be scored later without training CLEAR again.
+    save_candidate_scores: bool = False
 
     def __post_init__(self) -> None:
+        self.exclude_calibration_from_integration = bool(self.exclude_calibration_from_integration)
+        self.save_candidate_scores = bool(self.save_candidate_scores)
         self.target_holdout_fraction = float(self.target_holdout_fraction)
         self.reference_calibration_fraction = float(self.reference_calibration_fraction)
         self.semi_target_calibration_fraction = float(self.semi_target_calibration_fraction)
@@ -301,7 +323,8 @@ def parse_args() -> argparse.Namespace:
         nargs="+",
         default=None,
         help=(
-            "Conformal set-construction variants to run: threshold, mondrian, aps, aps_mondrian. "
+            "Conformal set-construction variants to run: threshold, mondrian, aps, aps_mondrian (default), and "
+            "aps_randomized, aps_mondrian_randomized, aps_mondrian_randomized_nonempty. "
             "Comma-separated values are also accepted."
         ),
     )
@@ -343,7 +366,7 @@ def _normalize_scheme_list(value: Any) -> list[str]:
 
 def _normalize_set_method_list(value: Any) -> list[str]:
     if value is None:
-        return list(SUPPORTED_SET_METHODS)
+        return list(DEFAULT_SET_METHODS)
     if isinstance(value, str):
         raw_items = value.split(",")
     else:
@@ -358,7 +381,7 @@ def _normalize_set_method_list(value: Any) -> list[str]:
             + ", ".join(unknown)
             + f". Supported: {', '.join(SUPPORTED_SET_METHODS)}"
         )
-    return _unique_preserve_order(methods) or list(SUPPORTED_SET_METHODS)
+    return _unique_preserve_order(methods) or list(DEFAULT_SET_METHODS)
 
 
 def _annotation_options_from_payload(payload: Mapping[str, Any]) -> AnnotationConfig:
@@ -550,6 +573,10 @@ def make_annotation_splits(
     )
 
     known = np.sort(np.concatenate([ref_train, ref_cal, target_known])).astype(int)
+    if annotation.exclude_calibration_from_integration:
+        integration = np.sort(np.concatenate([ref_train, target_fit])).astype(int)
+    else:
+        integration = known
     return {
         "ref_all": ref_all,
         "ref_train": ref_train,
@@ -560,6 +587,7 @@ def make_annotation_splits(
         "target_fit": target_fit,
         "target_cal": target_cal,
         "known": known,
+        "integration": integration,
     }
 
 
@@ -598,6 +626,7 @@ def _present_reference_dictionary(config: IntegrationConfig, obs: pd.DataFrame) 
 def train_clear_known(
     adata_known: sc.AnnData,
     config: IntegrationConfig,
+    exclude_calibration: bool = False,
 ) -> tuple[Integrator, torch.nn.Module, torch.Tensor, np.ndarray, list[str]]:
     logging.info("Training CLEAR on %d known cells", adata_known.n_obs)
     model_matrix = _matrix_from_layer(adata_known, config.lognorm_layer)
@@ -609,15 +638,20 @@ def train_clear_known(
     calibration_fraction_default = 0.35
     build_data_val_fraction_default = 0.2
 
+    # With exclude_calibration, the calibration cells are already outside adata_known, so the Integrator keeps
+    # no reserve of its own. Its per-epoch diagnostics calibrate on that reserve and only feed plots: they are off.
     integrator = Integrator(
         seed_offset=config.seed,
-        epochs=train_cvae_epochs_default,
+        epochs=config.conftr_fixed_epochs or train_cvae_epochs_default,
         lr=train_cvae_lr_default,
         kl_anneal_epochs=train_cvae_kl_anneal_epochs_default,
         batch_size=train_cvae_batch_size_default,
-        calibration_fraction=calibration_fraction_default,
+        calibration_fraction=0.0 if exclude_calibration else calibration_fraction_default,
         val_fraction=build_data_val_fraction_default,
         device="cuda" if torch.cuda.is_available() else "cpu",
+        diagnostics=not exclude_calibration,
+        early_stopping=config.conftr_fixed_epochs is None and config.conftr_val_loss_patience is None,
+        val_loss_patience=config.conftr_val_loss_patience,
     )
 
     cell_types = adata_known.obs[config.cell_type_col].astype(str).unique().tolist()
@@ -793,6 +827,39 @@ def _set_aps_mondrian(pi_row: np.ndarray, q_per_class: np.ndarray) -> list[int]:
     return sorted(included)
 
 
+def _aps_randomized_scores(pi: np.ndarray, cols: np.ndarray, u: np.ndarray) -> np.ndarray:
+    """Randomized APS score (Romano et al., 2020) of label cols[i] for cell i.
+
+    Score = normalized mass of the labels ranked strictly above the label, plus u[i] times its own mass.
+    """
+
+    pi = np.asarray(pi, dtype=np.float64)
+    cols = np.asarray(cols, dtype=int)
+    u = np.asarray(u, dtype=np.float64)
+    out = np.zeros(pi.shape[0], dtype=np.float64)
+    for i in range(pi.shape[0]):
+        p = pi[i]
+        t = int(cols[i])
+        out[i] = float(p[p > p[t]].sum() + u[i] * p[t])
+    return out
+
+
+def _set_aps_randomized(pi_row: np.ndarray, u: float, q_per_class: np.ndarray, keep_top: bool = False) -> list[int]:
+    """Randomized APS set: include c iff its randomized score (same u for every label of the cell) <= q_c.
+
+    With a constant q_per_class this is marginal randomized APS. The set can be empty; keep_top adds the arg-max.
+    """
+
+    pi_row = np.asarray(pi_row, dtype=np.float64)
+    above = (pi_row[None, :] > pi_row[:, None]).astype(np.float64) @ pi_row  # mass ranked strictly above c
+    included = [int(c) for c in range(pi_row.size) if above[c] + u * pi_row[c] <= float(q_per_class[c])]
+    if keep_top and pi_row.size:
+        top = int(np.argmax(pi_row))
+        if top not in included:
+            included.append(top)
+    return sorted(included)
+
+
 def _batch_and_cell_type_maps(adata_known: sc.AnnData, config: IntegrationConfig, cell_types: list[str]) -> tuple[dict[str, int], dict[str, int]]:
     batches = sorted(adata_known.obs[config.batch_key].astype(str).unique().tolist())
     batch_to_idx = {batch: idx for idx, batch in enumerate(batches)}
@@ -919,6 +986,7 @@ def evaluate_scheme(
     integrator: Integrator,
     cell_types: list[str],
     candidate_labels: list[str],
+    score_dump_path: Optional[Path] = None,
 ) -> dict[str, tuple[pd.DataFrame, pd.DataFrame, dict[str, Any]]]:
     """Evaluate one scheme under every requested conformal set-construction method.
 
@@ -1040,6 +1108,40 @@ def evaluate_scheme(
     )
 
     n_eval = int(eval_indices.size)
+
+    # Randomized APS: u comes from its own generator (seed, scheme), so the global RNG state and the
+    # other set methods are unchanged. One u per calibration cell and one per evaluated cell.
+    u_cal = u_eval = None
+    q_rnd = None
+    q_rnd_class = None
+    if any(method in RANDOMIZED_SET_METHODS for method in methods):
+        rng = np.random.default_rng([int(config.seed), SUPPORTED_SCHEMES.index(scheme), 2026])
+        u_cal = rng.uniform(size=cal_indices_usable.size)
+        u_eval = rng.uniform(size=n_eval)
+        rnd_nonconf = (
+            _aps_randomized_scores(_normalize_scores(cal_scores), cal_true_cols, u_cal)
+            if cal_indices_usable.size
+            else np.asarray([], dtype=np.float64)
+        )
+        q_rnd = _marginal_quantile(rnd_nonconf, target_coverage=target_coverage)
+        q_rnd_class = _class_quantiles(
+            rnd_nonconf, cal_true_cols, n_candidates=n_candidates, target_coverage=target_coverage, fallback=q_rnd
+        )
+
+    if score_dump_path is not None:
+        eval_true_cols = np.asarray([cand_to_idx[label] for label in unknown_labels[evaluable_mask]], dtype=int)
+        np.savez_compressed(
+            score_dump_path,
+            candidate_labels=np.asarray(candidate_labels, dtype=str),
+            eval_indices=eval_indices,
+            eval_scores=eval_scores,
+            eval_true_cols=eval_true_cols,
+            cal_indices=cal_indices_usable,
+            cal_scores=(cal_scores if cal_indices_usable.size else np.zeros((0, n_candidates), dtype=np.float32)),
+            cal_true_cols=cal_true_cols,
+        )
+        logging.info("Saved candidate-conditioned scores to %s", score_dump_path)
+
     for method in methods:
         if method == "threshold":
             index_sets = [_set_threshold(eval_scores[i], q_thr) for i in range(n_eval)]
@@ -1053,6 +1155,14 @@ def evaluate_scheme(
         elif method == "aps_mondrian":
             index_sets = [_set_aps_mondrian(eval_pi[i], q_aps_class) for i in range(n_eval)]
             extra = {"q_per_class": {candidate_labels[c]: float(q_aps_class[c]) for c in range(n_candidates)}}
+        elif method == "aps_randomized":
+            q_const = np.full(n_candidates, q_rnd, dtype=np.float64)
+            index_sets = [_set_aps_randomized(eval_pi[i], u_eval[i], q_const) for i in range(n_eval)]
+            extra = {"q_marginal": q_rnd}
+        elif method in ("aps_mondrian_randomized", "aps_mondrian_randomized_nonempty"):
+            keep_top = method.endswith("_nonempty")
+            index_sets = [_set_aps_randomized(eval_pi[i], u_eval[i], q_rnd_class, keep_top) for i in range(n_eval)]
+            extra = {"q_per_class": {candidate_labels[c]: float(q_rnd_class[c]) for c in range(n_candidates)}}
         else:
             raise ValueError(f"Unknown conformal set method: {method}")
 
@@ -1293,13 +1403,19 @@ def run_single_annotation_experiment(
 
     if splits["target_unknown"].size == 0:
         logging.warning("No target_unknown cells were created for %s; metrics will be empty.", run_name)
-    if splits["known"].size == 0:
+    if splits["integration"].size == 0:
         raise ValueError("No known cells available for CLEAR training.")
     if splits["ref_train"].size == 0:
         raise ValueError("No reference training cells available for classifier fitting.")
+    if annotation.exclude_calibration_from_integration:
+        held_out = np.concatenate([splits["ref_cal"], splits["target_cal"], splits["target_unknown"]])
+        if np.intersect1d(splits["integration"], held_out).size:
+            raise RuntimeError(f"{run_name}: calibration or evaluation cells entered the integration.")
 
-    adata_known = base_adata[splits["known"]].copy()
-    integrator, model, _, known_latent, cell_types = train_clear_known(adata_known, config)
+    adata_known = base_adata[splits["integration"]].copy()
+    integrator, model, _, known_latent, cell_types = train_clear_known(
+        adata_known, config, exclude_calibration=annotation.exclude_calibration_from_integration
+    )
     np.save(known_embedding_path(config, run_name, name_outputs), known_latent, allow_pickle=False)
 
     skipped_path = config.output_dir / f"{_run_prefix(run_name, name_outputs)}annotation_skipped_unknown.csv"
@@ -1316,12 +1432,17 @@ def run_single_annotation_experiment(
             config=config,
             annotation=annotation,
             splits=splits,
-            known_indices=splits["known"],
+            known_indices=splits["integration"],
             known_latent=known_latent,
             model=model,
             integrator=integrator,
             cell_types=cell_types,
             candidate_labels=reference_labels,
+            score_dump_path=(
+                config.output_dir / f"{_run_prefix(run_name, name_outputs)}annotation_candidate_scores_{scheme}.npz"
+                if annotation.save_candidate_scores
+                else None
+            ),
         )
         for method in annotation.set_methods:
             predictions, metrics, metadata = method_results[method]
@@ -1465,6 +1586,7 @@ def print_dry_run_plan(
     print(f"  schemes: {', '.join(annotation.annotation_schemes)}")
     print(f"  set_methods: {', '.join(annotation.set_methods)}")
     print(f"  target_holdout_fraction: {annotation.target_holdout_fraction}")
+    print(f"  exclude_calibration_from_integration: {annotation.exclude_calibration_from_integration}")
     print(f"  target_coverage: {annotation.target_coverage}")
     print(f"  repetitions: {n_repetitions}")
     print(f"  grid variants: {len(grid_configs)}")
@@ -1640,6 +1762,7 @@ def main() -> None:
     else:
         experiment_names = [args.experiment_name]
 
+    any_failed = False
     for exp_name in experiment_names:
         logging.info("Preparing annotation experiment %s", exp_name)
         config, annotation = json_args_annotation(
@@ -1717,7 +1840,10 @@ def main() -> None:
                         run_state["error"] = str(exc)
                         run_state["traceback"] = traceback.format_exc()
                         write_json_atomic(manifest_path, manifest)
+                    any_failed = True
                     continue
+                finally:
+                    _release_gpu_memory()
 
                 if metrics_df is not None:
                     metrics_tables.append(
@@ -1746,6 +1872,17 @@ def main() -> None:
 
         save_repetition_outputs(config, exp_name, metrics_tables, prediction_tables)
         logging.info("Annotation experiment %s completed.", exp_name)
+
+    if any_failed:
+        logging.error("At least one annotation run failed. See the manifest of each experiment.")
+        sys.exit(1)
+
+
+def _release_gpu_memory() -> None:
+    """Return cached GPU memory to the driver so other users and later runs can use it."""
+    gc.collect()
+    if torch is not None and torch.cuda.is_available():
+        torch.cuda.empty_cache()
 
 
 def cli() -> None:

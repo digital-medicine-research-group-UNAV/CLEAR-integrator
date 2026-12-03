@@ -7,6 +7,8 @@ from typing import List
 import numpy as np
 from sklearn.linear_model import LogisticRegression
 
+from .._legacy import _true_class_probs
+
 
 def evaluate_latent_logreg(
     latent_np: np.ndarray,
@@ -54,11 +56,10 @@ def evaluate_latent_logreg(
         clf.fit(latent_np[train_subset], cell_labels[train_subset])
 
         cal_probs = clf.predict_proba(latent_np[cal_indices])
-        cal_true_cols = np.searchsorted(clf.classes_, cell_labels[cal_indices])
-        cal_scores = 1.0 - cal_probs[np.arange(cal_indices.size), cal_true_cols]
+        # Unseen label in calibration: p = 0, so the score takes its maximum value (1).
+        cal_scores = 1.0 - _true_class_probs(cal_probs, clf.classes_, cell_labels[cal_indices])
 
         eval_probs = clf.predict_proba(latent_np[eval_subset])
-        eval_true_cols = np.searchsorted(clf.classes_, cell_labels[eval_subset])
 
         """ 
         cov_list = []
@@ -85,12 +86,6 @@ def evaluate_latent_logreg(
             size_list.append(avg_size)
         """
         
-        cal_labels = cell_labels[cal_indices]
-        idx_in_classes = np.searchsorted(clf.classes_, cal_labels)
-        if (idx_in_classes >= len(clf.classes_)).any() or (clf.classes_[idx_in_classes] != cal_labels).any():
-            raise ValueError("IndexError in evaluating conformal sets. Check class labels and predictions. Probably some cell-type missing not in the reference batch.")
-           
-            
         n_cal = cal_scores.size
         if n_cal == 0:
             q_hats = np.ones_like(alpha_list)
@@ -107,7 +102,11 @@ def evaluate_latent_logreg(
         size_list = set_sizes_all_alphas.mean(axis=1) 
 
         # Calcular la cobertura para todos los alfas de una vez
-        eval_true_probs = eval_probs[np.arange(eval_subset.size), eval_true_cols]
+        # Unseen label in evaluation: NaN compares False, so the cell is never covered.
+        eval_true_probs = _true_class_probs(eval_probs, clf.classes_, cell_labels[eval_subset], unseen_value=np.nan)
+        n_eval_unseen = int(np.isnan(eval_true_probs).sum())
+        if n_eval_unseen:
+            print(f"Warning: {n_eval_unseen}/{eval_subset.size} evaluation cells have a label the classifier never saw; counted as not covered.")
         contains_true_all_alphas = eval_true_probs[None, :] >= thresholds[:, None]
         cov_list = contains_true_all_alphas.mean(axis=1)
 
@@ -138,6 +137,7 @@ def evaluate_latent_logreg(
                 "n_train": int(train_subset.size),
                 "n_cal": int(cal_indices.size),
                 "n_eval": int(eval_subset.size),
+                "n_eval_unseen_label": n_eval_unseen,
             })
 
         covgap = max_gap if gap_objective == "max" else mean_gap
@@ -145,30 +145,39 @@ def evaluate_latent_logreg(
 
     
     # : train only on reference batch → validate on remaining batches
-    covgap = float("nan")
+    task_covgaps = []
     coverage_details = []
     for idx,(reference_batch_idx, target_batch_idx_list) in enumerate(ref_to_targets_idx.items()):
 
         train_mask = batch_labels[train_indices] == reference_batch_idx
         eval_mask = np.isin(batch_labels[val_indices], target_batch_idx_list)
-       
+
         cal_indices_aux = cal_indices[idx]
-    
+
 
         if train_mask.any() and eval_mask.any():
-            covgap, scenario_details = run_scenario(
+            task_covgap, scenario_details = run_scenario(
                                     LogisticRegression(max_iter=10000),
                                     train_indices[train_mask],
                                     val_indices[eval_mask],
                                     cal_indices_aux,
                                     target_coverage
                                 )
+            task_covgaps.append(task_covgap)
             for detail in scenario_details:
                 detail["reference_batch_idx"] = int(reference_batch_idx)
                 detail["target_batch_idx_list"] = ",".join(str(x) for x in target_batch_idx_list)
             coverage_details.extend(scenario_details)
         else:
             print("Latent conformal (train ref -> test other) skipped: insufficient samples.")
+
+    # Combine reference tasks with the same objective (previously only the last task was kept).
+    if not task_covgaps:
+        covgap = float("nan")
+    elif gap_objective == "max":
+        covgap = float(np.max(task_covgaps))
+    else:
+        covgap = float(np.mean(task_covgaps))
 
     if return_details:
         return {"covgap": covgap, "coverage": coverage_details}

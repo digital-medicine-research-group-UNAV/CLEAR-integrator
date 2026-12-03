@@ -17,8 +17,8 @@ venv/
 .pixi/
 .ipynb_checkpoints/
 
-# Local datasets and experiment outputs
-data/
+# Local datasets and experiment outputs (only the top-level data folder; src/clear_integration/data is code)
+/data/
 results/
 **/results/
 *.h5ad
@@ -34,11 +34,13 @@ plots/*.png
 plots/*.pdf
 plots/*.svg
 plots/*.csv
+plots/latex/
 
 # Coverage, logs, temporary files, and editor backups
 .coverage
 htmlcov/
 *.log
+logs/
 *.tmp
 *.bak
 *~

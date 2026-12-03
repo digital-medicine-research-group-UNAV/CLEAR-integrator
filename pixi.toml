@@ -2,7 +2,7 @@
 # Prioritize PyTorch/NVIDIA channels before conda-forge so CUDA libraries resolve with strict channel priority
 channels = ["pytorch", "nvidia", "conda-forge"]
 channel-priority = "disabled"
-name = "scripts"
+name = "clear-integration"
 platforms = ["linux-64"]
 version = "0.1.0"
 
@@ -25,6 +25,7 @@ h5py = { version = ">=3.9.0,<4", channel = "conda-forge" }
 scikit-misc = { version = ">=0.5.1,<0.6", channel = "conda-forge" }
 ipykernel = { version = ">=6.29,<7", channel = "conda-forge" }
 
+
 pynndescent = { version = ">=0.5.11,<0.6", channel = "conda-forge" }
 python-igraph = { version = ">=0.10.8,<0.11", channel = "conda-forge" }
 leidenalg = { version = ">=0.10.1,<0.11", channel = "conda-forge" }
@@ -32,7 +33,6 @@ leidenalg = { version = ">=0.10.1,<0.11", channel = "conda-forge" }
 [environments]
 cpu = ["cpu"]
 gpu = ["gpu"]
-dojo = []
 integration = ["gpu", "integration"]
 
 [feature.cpu.dependencies]
@@ -40,9 +40,6 @@ pytorch = { channel = "pytorch" }
 torchvision = { channel = "pytorch" }
 torchaudio = { channel = "pytorch" }
 cpuonly = { channel = "pytorch" }
-
-[feature.cpu.pypi-dependencies]
-torchsort = ">=0.1.10, <0.2"
 
 [feature.gpu.dependencies]
 pytorch = { channel = "pytorch" }
@@ -52,16 +49,12 @@ pytorch-cuda = { version = "12.1.*", channel = "pytorch" }
 libcublas = { version = "12.1.*", channel = "nvidia" }
 libcufft = { version = "11.0.2.4", channel = "nvidia" }
 
-[feature.gpu.pypi-dependencies]
-torchsort = ">=0.1.10, <0.2"
-
 [feature.integration.pypi-dependencies]
 scvi-tools = ">=1.1.4,<1.2"
 scanorama = ">=1.7.4,<2"
 harmonypy = ">=0.0.10,<0.1"
 scFountain = ">=0.0.7,<0.1"
-jax = ">=0.4.26,<0.5"
-jaxlib = ">=0.4.26,<0.5"
+jax = { version = "==0.4.38", extras = ["cuda12_pip"] } 
 scib-metrics = ">=0.4,<1"
 
 [tool.pixi.tasks]
