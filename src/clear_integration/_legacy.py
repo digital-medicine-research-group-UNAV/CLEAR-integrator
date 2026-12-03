@@ -1,5 +1,6 @@
 import math
 import os
+import time
 from collections import defaultdict
 from dataclasses import dataclass
 from typing import Optional, Tuple, List, Callable
@@ -10,10 +11,17 @@ import pandas as pd
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import warnings
 try:
     import torchsort
-except Exception:
+except Exception as _torchsort_import_error:
     torchsort = None
+    warnings.warn(
+        f"torchsort could not be imported ({_torchsort_import_error}). "
+        "CLEAR training is not affected: its quantile uses a straight-through estimator. "
+        "Only a direct call to _softsort_1d falls back to the pure-PyTorch soft sort.",
+        RuntimeWarning,
+    )
 
 from torch.utils.data import DataLoader, TensorDataset, Subset
 
@@ -385,39 +393,83 @@ def plot_conftr_diagnostics(model, plots_dir=plots_dir):
 
 
 
+_TORCHSORT_CUDA_AVAILABLE = True
+_TORCHSORT_FAILED = False
+
+
+def _pav_decreasing_blocks(y: np.ndarray) -> np.ndarray:
+    """Block ids of the decreasing isotonic regression of `y` (pool adjacent violators)."""
+    sums, counts, starts = [], [], []
+    for i, v in enumerate(y):
+        sums.append(float(v)); counts.append(1); starts.append(i)
+        while len(sums) > 1 and sums[-2] / counts[-2] < sums[-1] / counts[-1]:
+            last_sum, last_count = sums.pop(), counts.pop()
+            starts.pop()
+            sums[-1] += last_sum
+            counts[-1] += last_count
+    ids = np.empty(len(y), dtype=np.int64)
+    for b, (s0, c) in enumerate(zip(starts, counts)):
+        ids[s0:s0 + c] = b
+    return ids
+
+
+def _soft_sort_l2_torch(values: torch.Tensor, tau: float) -> torch.Tensor:
+    """
+    Ascending L2 soft sort (Blondel et al., 2020) in pure PyTorch.
+    Same forward and gradient as torchsort.soft_sort(regularization="l2").
+    """
+    n = values.numel()
+    s = torch.sort(-values, descending=True).values
+    w = torch.arange(n, 0, -1, device=values.device, dtype=values.dtype) / tau
+    y = w - s
+    ids = torch.from_numpy(_pav_decreasing_blocks(y.detach().cpu().numpy())).to(values.device)
+    n_blocks = int(ids.max().item()) + 1
+    block_sum = torch.zeros(n_blocks, device=values.device, dtype=y.dtype).index_add(0, ids, y)
+    block_cnt = torch.bincount(ids, minlength=n_blocks).to(y.dtype)
+    sol = (block_sum / block_cnt)[ids]
+    return -(w - sol)
+
+
 def _softsort_1d(values: torch.Tensor, tau: float, ascending: bool = True):
-    if 'torchsort' in globals() and torchsort is not None:
-        if hasattr(torchsort, "soft_sort"):
-            return torchsort.soft_sort(values, regularization_strength=tau, descending=not ascending)
-        if hasattr(torchsort, "softsort"):
-            return torchsort.softsort(values, tau=tau, direction=("ASCENDING" if ascending else "DESCENDING"))
-    return None
+    global _TORCHSORT_CUDA_AVAILABLE, _TORCHSORT_FAILED
+    values = values.reshape(-1)
+    s = None
+    if torchsort is not None and not _TORCHSORT_FAILED:
+        try:
+            # torchsort expects a 2-D (batch, n) tensor and always sorts ascending.
+            if values.is_cuda and not _TORCHSORT_CUDA_AVAILABLE:
+                s = torchsort.soft_sort(values.cpu().reshape(1, -1), regularization_strength=tau)
+            else:
+                try:
+                    s = torchsort.soft_sort(values.reshape(1, -1), regularization_strength=tau)
+                except ImportError:
+                    # torchsort was built without its CUDA extension: run it on CPU.
+                    _TORCHSORT_CUDA_AVAILABLE = False
+                    warnings.warn("torchsort CUDA extension not available; running soft sort on CPU.",
+                                  RuntimeWarning)
+                    s = torchsort.soft_sort(values.cpu().reshape(1, -1), regularization_strength=tau)
+            s = s.reshape(-1).to(values.device)
+        except Exception as e:
+            _TORCHSORT_FAILED = True
+            warnings.warn(f"torchsort.soft_sort failed ({e}); using the pure-PyTorch soft sort.",
+                          RuntimeWarning)
+            s = None
+    if s is None:
+        s = _soft_sort_l2_torch(values, tau)
+    return s if ascending else s.flip(0)
 
 def _smooth_quantile_1d(values: torch.Tensor, q: float, tau: float = 1e-2) -> torch.Tensor:
     """
-    Differentiable-ish quantile for 1D tensors.
-    Prefers SoftSort; falls back to straight-through estimator (STE).
+    Straight-through quantile for 1D tensors: the forward pass uses the exact empirical
+    quantile and the backward pass uses the gradient of the mean. `tau` has no effect.
     """
     n = values.shape[0]
     q = max(0.0, min(1.0, float(q)))
     if n <= 1:
         return values.mean()
 
-    s = _softsort_1d(values, tau=tau, ascending=True)
-    if s is not None:
-        if s.ndim > 1: s = s.reshape(-1)
-        idx = q * (n - 1)
-        low = int(torch.floor(torch.tensor(idx, device=values.device)).item())
-        high = min(low + 1, n - 1)
-        w = idx - low
-        return torch.lerp(s[low], s[high], torch.tensor(w, device=values.device, dtype=s.dtype))
-    else:
-        try:
-            hard = torch.quantile(values.detach(), q)
-        except AttributeError:
-            k = max(1, int(round(q * n)))
-            hard = torch.kthvalue(values.detach(), k=k).values
-        return values.mean() + (hard - values.mean()).detach()
+    hard = torch.quantile(values.detach(), q)
+    return values.mean() + (hard - values.mean()).detach()
 
 
 def _smooth_calibrate_thr(scores: torch.Tensor,
@@ -712,11 +764,10 @@ def conftr_loss_mondrian_balanced(
     if cal_idx.numel() == 0:
         zero = scores.new_tensor(0.0)
         diag = {
-            "tau": 0.0 if "thr_balanced" in __name__ else None,
             "tau_by_class": torch.zeros(
                 num_classes if num_classes is not None else scores.size(1),
                 device=scores.device
-            ).cpu() if "mondrian" in __name__ else None,
+            ).cpu(),
             "mean_set_size_pred": 0.0,
             "mean_L_class": 0.0,
             "mean_Omega": 0.0,
@@ -1097,18 +1148,14 @@ class TrainConfig:
     lr: float = 5e-4
     batch_size: int = 124
     weight_decay: float = 5e-4
-    kl_anneal_epochs: int = 5
+    kl_anneal_epochs: int = 5  # unused: beta is constant; kept for API compatibility
     grad_clip: Optional[float] =  1.0
     lr_gamma: float =  0.5
     lr_patience: int = 4
     min_lr: float = 1e-5
     early_stopping_patience: int = 8
-
-
-def _kl_beta(epoch: int, cfg: TrainConfig) -> float:
-    if cfg.kl_anneal_epochs <= 0:
-        return 1.0
-    return min(2.0, (epoch + 1) / cfg.kl_anneal_epochs)
+    early_stopping: bool = True
+    val_loss_patience: Optional[int] = None  # stop on validation total loss, counted once the temperature is stable
 
 
 def train_cvae(
@@ -1206,6 +1253,8 @@ def train_cvae(
     cer_patience = max(1, int(math.ceil(cfg.early_stopping_patience / 2)))
     temp_target_stable_epochs = 0
     allow_refinement_stop_before_temp_target = False
+    best_stable_val_loss = float("inf")
+    no_improve_stable_val_loss = 0
 
     def _collect_model_conftr_debug(bucket, model):
         d = getattr(model, "current_conftr_diag", {})
@@ -1348,6 +1397,7 @@ def train_cvae(
             best_val_true_p_superuniform_violation = float("inf")
             no_improve_val_true_p_superuniform_violation = 0
 
+        epoch_start = time.perf_counter()
         for xb, bb, yb in train_loader:
             xb = xb.to(device, non_blocking=True)
             bb = bb.to(device, non_blocking=True)
@@ -1411,6 +1461,10 @@ def train_cvae(
             "coverage_gap_monitor": float("nan"),
             "coverage_shortfall": float("nan"),
         }
+        if device.type == "cuda":
+            torch.cuda.synchronize()
+        train_seconds = time.perf_counter() - epoch_start
+
         if val_loader is not None:
 
             model.eval()
@@ -1514,6 +1568,7 @@ def train_cvae(
                     
         entry = {
             "epoch": int(epoch + 1),
+            "train_seconds": float(train_seconds),
             "beta": float(beta),
             "conf_T": float(model.conf_T),
             "train_total_loss": float(train_loss),
@@ -1647,7 +1702,7 @@ def train_cvae(
                 no_improve_val_conftr_total_loss += 1
 
             if no_improve_val_conftr_total_loss >= cfg.early_stopping_patience:
-                if can_stop_after_temp_stable:
+                if can_stop_after_temp_stable and cfg.early_stopping:
                     _vprint(
                         verbose,
                         1,
@@ -1676,7 +1731,7 @@ def train_cvae(
                 epoch > epochs_CG_end
                 and no_improve_val_true_p_superuniform_violation >= cfg.early_stopping_patience
             ):
-                if can_stop_after_temp_stable:
+                if can_stop_after_temp_stable and cfg.early_stopping:
                     _vprint(
                         verbose,
                         1,
@@ -1721,9 +1776,25 @@ def train_cvae(
             _vprint(verbose, 2, f"no_improve_refinement: {no_improve_cov_overall}")
 
             if no_improve_cov_overall >= cfg.early_stopping_patience:
-                if can_stop_after_temp_stable or allow_refinement_stop_before_temp_target:
+                if cfg.early_stopping and (can_stop_after_temp_stable or allow_refinement_stop_before_temp_target):
                     _vprint(verbose, 1, f"{monitor_source.title()} refinement metric did not improve for {cfg.early_stopping_patience} epochs, stopping at epoch {epoch + 1}.")
                     break
+
+        if cfg.val_loss_patience is not None and can_stop_after_temp_stable and 'val_loss' in locals() and np.isfinite(val_loss):
+            # The loss depends on the temperature, so only epochs at the final temperature are compared.
+            if val_loss < best_stable_val_loss - 0.0001 * abs(best_stable_val_loss):
+                best_stable_val_loss = float(val_loss)
+                no_improve_stable_val_loss = 0
+            else:
+                no_improve_stable_val_loss += 1
+            if no_improve_stable_val_loss >= cfg.val_loss_patience:
+                _vprint(
+                    verbose,
+                    1,
+                    f"Validation total loss did not improve for {cfg.val_loss_patience} epochs "
+                    f"at the final temperature, stopping at epoch {epoch + 1}."
+                )
+                break
             
 
 
@@ -1807,6 +1878,7 @@ class DataPreparation():
         val_fraction: float = 0.2,
         batch_size: int = 256,
         calibration_fraction: float = 0.3,
+        test_fraction: float = 0.0,
     ):  
         
         verbose = getattr(self, "verbose", 2)
@@ -1815,6 +1887,7 @@ class DataPreparation():
             raise ValueError("Counts tensor must align with batch and cell type annotations")
         dataset = TensorDataset(counts_tensor, self.b_tensor, self.ct_tensor)
 
+        self.test_indices = None
         rng_local = np.random.default_rng(124 + 10 + seed_offset)
         all_indices = np.arange(len(dataset))
 
@@ -1865,6 +1938,7 @@ class DataPreparation():
                 cal_indices_list.append(cal_indices)
         else:
             cal_indices = np.asarray([], dtype=np.int64)
+            cal_indices_list = [np.asarray([], dtype=np.int64) for _ in self.reference_batch_idx_list]
 
         cal_index_flatten = np.concatenate(cal_indices_list) if calibration_fraction > 0.0 else np.asarray([], dtype=np.int64)
         
@@ -1878,6 +1952,13 @@ class DataPreparation():
             if n_val > 0:
                 val_sel = rng_local.choice(pool_indices, size=n_val, replace=False)
                 train_sel = np.setdiff1d(pool_indices, val_sel, assume_unique=False)
+                if test_fraction > 0.0:
+                    # Part of the validation cells becomes an untouched test set: training never reads it.
+                    # A separate generator keeps the training and calibration cells unchanged.
+                    n_test = int(np.floor(n_val * test_fraction))
+                    shuffled = np.random.default_rng(124 + 11 + seed_offset).permutation(np.sort(val_sel))
+                    self.test_indices = np.sort(shuffled[:n_test]).astype(np.int64)
+                    val_sel = shuffled[n_test:]
                 val_ds = Subset(dataset, val_sel.tolist())
             else:
                 train_sel = pool_indices
@@ -1923,9 +2004,10 @@ class DataPreparation():
         _vprint(verbose, 2, label_counts_pytorch)
 
         _vprint(verbose, 2, f"\nValidation dataset length: {len(val_ds) if val_ds is not None else 0}")
-        unique_labels, counts = torch.unique(dataset.tensors[2][val_ds.indices], return_counts=True)
-        label_counts_pytorch = dict(zip(unique_labels.tolist(), counts.tolist()))
-        _vprint(verbose, 2, label_counts_pytorch)
+        if val_ds is not None:
+            unique_labels, counts = torch.unique(dataset.tensors[2][val_ds.indices], return_counts=True)
+            label_counts_pytorch = dict(zip(unique_labels.tolist(), counts.tolist()))
+            _vprint(verbose, 2, label_counts_pytorch)
         
         for idx_cal in cal_indices_list:
             _vprint(verbose, 2, f"\nCalibration set size: {idx_cal.size}")
@@ -1934,6 +2016,25 @@ class DataPreparation():
             _vprint(verbose, 2, label_counts_pytorch)
         
         return counts_tensor, train_loader, val_loader, cal_indices_list
+
+
+def _true_class_probs(
+    probs: np.ndarray,
+    classes: np.ndarray,
+    labels: np.ndarray,
+    unseen_value: float = 0.0,
+) -> np.ndarray:
+    """
+    Probability of each cell's true label under a fitted classifier.
+    A label the classifier never saw has no column, so it gets `unseen_value`.
+    Never index with a raw searchsorted result: an unseen label maps to a wrong column or out of bounds.
+    """
+    cols = np.searchsorted(classes, labels)
+    seen = cols < len(classes)
+    seen[seen] = classes[cols[seen]] == labels[seen]
+    out = np.full(labels.shape[0], unseen_value, dtype=np.float64)
+    out[seen] = probs[np.flatnonzero(seen), cols[seen]]
+    return out
 
 
 def evaluate_latent_logreg(
@@ -1971,18 +2072,11 @@ def evaluate_latent_logreg(
         clf.fit(latent_np[train_subset], cell_labels[train_subset])
 
         cal_probs = clf.predict_proba(latent_np[cal_indices])
-        cal_true_cols = np.searchsorted(clf.classes_, cell_labels[cal_indices])
-        cal_scores = 1.0 - cal_probs[np.arange(cal_indices.size), cal_true_cols]
+        # Unseen label in calibration: p = 0, so the score takes its maximum value (1).
+        cal_scores = 1.0 - _true_class_probs(cal_probs, clf.classes_, cell_labels[cal_indices])
 
         eval_probs = clf.predict_proba(latent_np[eval_subset])
-        eval_true_cols = np.searchsorted(clf.classes_, cell_labels[eval_subset])
 
-        cal_labels = cell_labels[cal_indices]
-        idx_in_classes = np.searchsorted(clf.classes_, cal_labels)
-        if (idx_in_classes >= len(clf.classes_)).any() or (clf.classes_[idx_in_classes] != cal_labels).any():
-            raise ValueError("IndexError in evaluating conformal sets. Check class labels and predictions. Probably some cell-type missing not in the reference batch.")
-           
-            
         n_cal = cal_scores.size
         if n_cal == 0:
             q_hats = np.ones_like(alpha_list)
@@ -1998,7 +2092,8 @@ def evaluate_latent_logreg(
         set_sizes_all_alphas = mask.sum(axis=2)
         size_list = set_sizes_all_alphas.mean(axis=1) 
 
-        eval_true_probs = eval_probs[np.arange(eval_subset.size), eval_true_cols]
+        # Unseen label in evaluation: NaN compares False, so the cell is never covered.
+        eval_true_probs = _true_class_probs(eval_probs, clf.classes_, cell_labels[eval_subset], unseen_value=np.nan)
         contains_true_all_alphas = eval_true_probs[None, :] >= thresholds[:, None]
         cov_list = contains_true_all_alphas.mean(axis=1)
 
@@ -2015,13 +2110,14 @@ def evaluate_latent_logreg(
 
         return covgap
 
+    task_covgaps = []
     for idx,(reference_batch_idx, target_batch_idx_list) in enumerate(ref_to_targets_idx.items()):
 
         train_mask = batch_labels[train_indices] == reference_batch_idx
         eval_mask = np.isin(batch_labels[val_indices], target_batch_idx_list)
-       
+
         cal_indices_aux = cal_indices[idx]
-    
+
 
         if train_mask.any() and eval_mask.any():
             covgap = run_scenario(
@@ -2031,10 +2127,13 @@ def evaluate_latent_logreg(
                                     cal_indices_aux,
                                     target_coverage
                                 )
+            if covgap is not None:
+                task_covgaps.append(covgap)
         else:
             _vprint(verbose, 2, "Latent conformal (train ref -> test other) skipped: insufficient samples.")
 
-    return covgap
+    # Average over reference tasks (previously only the last task was returned).
+    return float(np.mean(task_covgaps)) if task_covgaps else float("nan")
 
 
 
@@ -2048,10 +2147,15 @@ class Integrator(DataPreparation):
                 batch_size: int = 64,
                 calibration_fraction: float = 0.3,
                 val_fraction: float = 0.2,
+                test_fraction: float = 0.0,
                 device: str = torch.device("cuda" if torch.cuda.is_available() else "cpu"),
                 num_workers: Optional[int] = None,
                 pin_memory: Optional[bool] = None,
-                verbose: int | bool = 0,):
+                verbose: int | bool = 0,
+                conformal: bool = True,
+                diagnostics: bool = True,
+                early_stopping: bool = True,
+                val_loss_patience: Optional[int] = None,):
 
         self.verbose = _normalize_verbose(verbose)
         self.seed_offset = seed_offset
@@ -2061,6 +2165,13 @@ class Integrator(DataPreparation):
         self.batch_size = batch_size
         self.calibration_fraction = calibration_fraction
         self.val_fraction = val_fraction
+        self.test_fraction = test_fraction
+        # conformal=False trains the plain cVAE, to measure the cost of the conformal loss.
+        # diagnostics=False drops per-epoch monitoring that training does not need (logistic regression, plots).
+        self.conformal = conformal
+        self.diagnostics = diagnostics
+        self.early_stopping = early_stopping
+        self.val_loss_patience = val_loss_patience
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
         if num_workers is None:
@@ -2128,7 +2239,8 @@ class Integrator(DataPreparation):
                     seed_offset=self.seed_offset,
                     batch_size=self.batch_size,
                     calibration_fraction=self.calibration_fraction,
-                    val_fraction=self.val_fraction
+                    val_fraction=self.val_fraction,
+                    test_fraction=self.test_fraction,
                 )
                 _vprint(verbosity, 2, f"Evaluating average calibration samples for reference batch {ref_idx}...")
                 cal_samples = []
@@ -2155,6 +2267,14 @@ class Integrator(DataPreparation):
 
                 _vprint(verbosity, 1, f"Current batch size: {self.batch_size}, average cal samples for ref batch {ref_idx}: {cal_samples_av}")
                 if cal_samples_av <= 90:
+                    if self.batch_size >= len(train_loader.dataset):
+                        # One mini-batch already holds all training cells: doubling cannot help.
+                        warnings.warn(
+                            f"Reference batch {ref_idx} has only {cal_samples_av:.0f} training cells "
+                            f"per mini-batch (target > 90); keeping batch size {self.batch_size}.",
+                            RuntimeWarning,
+                        )
+                        break
                     self.batch_size = int(self.batch_size * 2)
 
         _vprint(verbosity, 1, f"\nAdjusted batch size: {self.batch_size}\n")
@@ -2177,13 +2297,15 @@ class Integrator(DataPreparation):
 
         
 
-        model = ConditionalVAE(cfg).to(self.device)
+        model = ConditionalVAE(cfg, enable_classification=self.conformal).to(self.device)
 
         train_cfg = TrainConfig(
             epochs=self.epochs,
             lr=self.lr,
             batch_size=self.batch_size,
             kl_anneal_epochs=self.kl_anneal_epochs,
+            early_stopping=self.early_stopping,
+            val_loss_patience=self.val_loss_patience,
         )
 
 
@@ -2256,7 +2378,8 @@ class Integrator(DataPreparation):
             
         self.b_tensor = self.b_tensor.to(self.device, non_blocking=True)
         self.ct_tensor = self.ct_tensor.to(self.device, non_blocking=True)
-        counts_tensor = counts_tensor.to(self.device, non_blocking=True)
+        if self.diagnostics:  # only the per-epoch monitoring needs the whole dataset on the device
+            counts_tensor = counts_tensor.to(self.device, non_blocking=True)
 
         train_cvae(
             model,
@@ -2266,7 +2389,7 @@ class Integrator(DataPreparation):
             reference_batch_dict=self.ref_to_targets_idx,
             cal_indices=cal_indices,
             cell_types=cell_types,
-            epoch_callback=latent_progress_callback,
+            epoch_callback=latent_progress_callback if self.diagnostics else None,
             device=self.device,
             beta = beta,
             epochs_CG_start  = epochs_CG_start,
@@ -2277,6 +2400,7 @@ class Integrator(DataPreparation):
             verbose=verbosity,
         )
 
-        plot_training_curves(model, plots_dir=plots_dir, verbose=verbosity)
+        if self.diagnostics:
+            plot_training_curves(model, plots_dir=plots_dir, verbose=verbosity)
 
         return model, counts_tensor

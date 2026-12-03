@@ -21,7 +21,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Iterable, Mapping, List, Optional, Any
 import shutil
+import gc
 import os
+import tempfile
 import itertools
 
 from anndata.io import read_csv, read_loom, read_text, read_elem
@@ -30,6 +32,8 @@ from anndata.abc import CSRDataset, CSCDataset
 
 # Keep JAX from preallocating most GPU memory when metrics run after PyTorch models.
 os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
+# Reduce fragmentation: the GPU is shared, so a large allocation may fail even with enough free memory.
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 #os.environ.setdefault("JAX_PLATFORMS", "cpu")
 #os.environ.setdefault("JAX_PLATFORM_NAME", "cpu")
 
@@ -62,6 +66,14 @@ warnings.filterwarnings("ignore", category=FutureWarning, module="anndata")
 
 TRAINING_LOGREG_TARGET_COVERAGE = 0.90
 
+# Fraction of the validation cells kept as the final test set, the same for all methods.
+EVALUATION_TEST_FRACTION = 0.5
+
+# Neighbours of the graph used by kbet_per_label (the value of the scib-metrics Benchmarker).
+# paper/recompute_kbet.py uses the same value.
+KBET_N_NEIGHBORS = 90
+
+
 @dataclass
 class IntegrationConfig:
     """Runtime configuration for the integration comparison."""
@@ -75,6 +87,7 @@ class IntegrationConfig:
     n_repetitions: int = 1
     hyperparams: Dict[str, Any] = field(default_factory=dict)
     min_cells_per_type: int = 300
+    min_ref_cells_per_type: int = 10
     n_top_genes: int = 4000
     cell_type_col: str = None #"cell_type"
     reference_dictionary: Dict[str, List[str]] = field(default_factory=dict)
@@ -101,6 +114,14 @@ class IntegrationConfig:
     metrics_batch_size: int = 256
     
     pca_components: int = 50
+    # Used by the performance benchmark (paper/run_performance.py); defaults keep the paper behaviour.
+    conftr_conformal: bool = True
+    conftr_diagnostics: bool = True
+    conftr_fixed_epochs: Optional[int] = None
+    conftr_val_loss_patience: Optional[int] = None
+    fastmnn_d: int = 50
+    fastmnn_k: int = 20
+    fastmnn_ndist: float = 3.0
     scvi_latent_dim: int = 16
     scvi_max_epochs: int = 400
     scvi_batch_size: int = 256
@@ -300,6 +321,13 @@ def method_embedding_path(config: IntegrationConfig, method: str, run_name: Opti
     return config.output_dir / f"{method_output_prefix(run_name, name_outputs)}{method}_embedding.npy"
 
 
+def _release_gpu_memory() -> None:
+    """Return cached GPU memory to the driver so other users and later methods can use it."""
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
 def method_status_path(config: IntegrationConfig, method: str, run_name: Optional[str], name_outputs: bool) -> Path:
     return config.output_dir / f"{method_output_prefix(run_name, name_outputs)}{method}_status.json"
 
@@ -341,6 +369,7 @@ def config_preprocess_signature(config: IntegrationConfig) -> Dict[str, Any]:
         "subset_max_cells": config.subset_max_cells,
         "seed": config.seed,
         "min_cells_per_type": config.min_cells_per_type,
+        "min_ref_cells_per_type": config.min_ref_cells_per_type,
         "n_top_genes": config.n_top_genes,
         "cell_type_col": config.cell_type_col,
         "reference_dictionary": config.reference_dictionary,
@@ -423,6 +452,40 @@ def set_global_seeds(seed: int) -> None:
         torch.set_float32_matmul_precision("high")
 
 
+def filter_rare_reference_types(adata: sc.AnnData, config: IntegrationConfig) -> sc.AnnData:
+    """Keep cell types with enough cells in every reference batch.
+
+    min_cells_per_type counts cells across all batches, so a type can pass it with almost no reference
+    cells. The post hoc classifier and its calibration use reference cells only, so such a type may be
+    missing from them.
+    """
+    if config.min_ref_cells_per_type <= 0:
+        return adata
+    cell_types = adata.obs[config.cell_type_col].astype(str)
+    batches = adata.obs[config.batch_key].astype(str)
+    keep_types = set(cell_types.unique())
+    for reference in config.reference_dictionary:
+        counts = cell_types[batches == str(reference)].value_counts()
+        keep_types &= set(counts[counts >= config.min_ref_cells_per_type].index)
+    if not keep_types:
+        raise ValueError(
+            f"No cell types have at least {config.min_ref_cells_per_type} cells in every reference batch."
+        )
+    removed = sorted(set(cell_types.unique()) - keep_types)
+    if removed:
+        logging.warning(
+            "Removed %d cell type(s) with fewer than %d reference cells: %s",
+            len(removed),
+            config.min_ref_cells_per_type,
+            ", ".join(removed),
+        )
+        adata = adata[cell_types.isin(keep_types).to_numpy()].copy()
+        adata.obs[config.cell_type_col] = (
+            adata.obs[config.cell_type_col].astype("category").cat.remove_unused_categories()
+        )
+    return adata
+
+
 def load_and_prepare_data(config: IntegrationConfig) -> sc.AnnData:
     logging.info("Loading AnnData from %s", config.data_path)
 
@@ -467,6 +530,8 @@ def load_and_prepare_data(config: IntegrationConfig) -> sc.AnnData:
             adata.obs[config.cell_type_col].astype("category").cat.remove_unused_categories()
         )
         logging.info("Filtered to %d cell types with ≥%d cells each", len(keep_types),config.min_cells_per_type,)
+
+    adata = filter_rare_reference_types(adata, config)
 
 
     # Select highly variable genes
@@ -643,6 +708,44 @@ def run_harmony(adata: sc.AnnData, config: IntegrationConfig) -> np.ndarray:
     )
     return adata_harmony.obsm["X_pca_harmony"].astype(np.float32)
 
+def run_fastmnn(adata: sc.AnnData, config: IntegrationConfig) -> np.ndarray:
+    """Official batchelor::fastMNN, run in the isolated R environment of envs/fastmnn."""
+    logging.info("Running FastMNN integration")
+    project_root = Path(__file__).resolve().parents[3]
+    diagnostics_dir = config.output_dir / f"fastmnn_diagnostics_seed{config.seed}"
+    diagnostics_dir.mkdir(parents=True, exist_ok=True)
+
+    # Cells-by-genes CSR holds the same arrays as the genes-by-cells CSC that R expects.
+    expression = sparse.csr_matrix(adata.layers[config.lognorm_layer], dtype=np.float32)
+    expression.sort_indices()
+    with tempfile.TemporaryDirectory(dir=config.output_dir, prefix=".fastmnn_") as temp_dir:
+        temp_path = Path(temp_dir)
+        expression.data.astype(np.float32).tofile(temp_path / "data.bin")
+        expression.indices.astype(np.int32).tofile(temp_path / "indices.bin")
+        expression.indptr.astype(np.int32).tofile(temp_path / "indptr.bin")
+        (temp_path / "dims.txt").write_text(f"{expression.shape[1]}\n{expression.shape[0]}\n")
+        (temp_path / "batches.txt").write_text(
+            "\n".join(adata.obs[config.batch_key].astype(str).tolist()) + "\n"
+        )
+        del expression
+
+        # Runners usually start inside `pixi run`: drop its variables so R gets its own environment.
+        r_env = {k: v for k, v in os.environ.items() if not k.startswith(("PIXI_", "CONDA_"))}
+        subprocess.run(
+            [
+                "pixi", "run", "--manifest-path", str(project_root / "envs" / "fastmnn" / "pixi.toml"),
+                "Rscript", str(project_root / "paper" / "fastmnn_runner.R"),
+                str(temp_path), str(temp_path), str(diagnostics_dir),
+                str(config.seed), str(config.fastmnn_d), str(config.fastmnn_k), str(config.fastmnn_ndist),
+            ],
+            check=True,
+            env=r_env,
+        )
+        n_cells, n_dims = (int(v) for v in (temp_path / "embedding_dims.txt").read_text().split())
+        embedding = np.fromfile(temp_path / "embedding.bin", dtype=np.float64)
+    return embedding.reshape((n_cells, n_dims), order="F").astype(np.float32)
+
+
 def run_conftr(adata: sc.AnnData, config: IntegrationConfig) -> np.ndarray:
 
     logging.info("Running conftr integration")
@@ -658,13 +761,18 @@ def run_conftr(adata: sc.AnnData, config: IntegrationConfig) -> np.ndarray:
 
     integrador = Integrator(
         seed_offset=config.seed,
-        epochs=train_cvae_epochs_default,
+        epochs=config.conftr_fixed_epochs or train_cvae_epochs_default,
         lr=train_cvae_lr_default,
         kl_anneal_epochs=train_cvae_kl_anneal_epochs_default,
         batch_size=train_cvae_batch_size_default,
         calibration_fraction=calibration_fraction_default,
         val_fraction=build_data_val_fraction_default,
+        test_fraction=EVALUATION_TEST_FRACTION,
         device="cuda" if torch.cuda.is_available() else "cpu",
+        conformal=config.conftr_conformal,
+        diagnostics=config.conftr_diagnostics,
+        early_stopping=config.conftr_fixed_epochs is None and config.conftr_val_loss_patience is None,
+        val_loss_patience=config.conftr_val_loss_patience,
     )
 
     cell_types = adata.obs[config.cell_type_col].astype(str).unique().tolist() #list of cell types
@@ -697,21 +805,31 @@ def run_conftr(adata: sc.AnnData, config: IntegrationConfig) -> np.ndarray:
             #alpha_max_weight = 0.1
         )  
 
-    conftr_plots_dir = config.output_dir / "conftr_training_plots"
-    plot_training_curves(model, plots_dir=conftr_plots_dir)
-    plot_conftr_diagnostics(model, plots_dir=conftr_plots_dir)
+    if config.conftr_diagnostics:
+        conftr_plots_dir = config.output_dir / "conftr_training_plots"
+        plot_training_curves(model, plots_dir=conftr_plots_dir)
+        plot_conftr_diagnostics(model, plots_dir=conftr_plots_dir)
+    config.conftr_last_history = model.history
+    config.conftr_last_batch_size = integrador.batch_size
 
     model.eval()
     with torch.no_grad():
-        mu_z, logvar_z = model.encode(
-            counts_tensor.to(integrador.device),
-            integrador.b_tensor.to(integrador.device),
-            integrador.ct_tensor.to(integrador.device),
-        )
-        latent_np = mu_z.cpu().numpy()
-        recon_mu, _ = model.decode(mu_z, integrador.b_tensor.to(integrador.device), integrador.ct_tensor.to(integrador.device))
-        recon_np = recon_mu.cpu().numpy()
-        logvar_np = logvar_z.cpu().numpy()  
+        # Encode/decode in chunks to avoid CUDA OOM on large datasets.
+        chunk_size = 8192
+        mu_chunks, logvar_chunks, recon_chunks = [], [], []
+        for start in range(0, counts_tensor.shape[0], chunk_size):
+            sl = slice(start, start + chunk_size)
+            b_chunk = integrador.b_tensor[sl].to(integrador.device)
+            ct_chunk = integrador.ct_tensor[sl].to(integrador.device)
+            mu_c, logvar_c = model.encode(counts_tensor[sl].to(integrador.device), b_chunk, ct_chunk)
+            mu_chunks.append(mu_c.cpu())
+            logvar_chunks.append(logvar_c.cpu())
+            if config.conftr_diagnostics:
+                recon_c, _ = model.decode(mu_c, b_chunk, ct_chunk)
+                recon_chunks.append(recon_c.cpu())
+        latent_np = torch.cat(mu_chunks).numpy()
+        recon_np = torch.cat(recon_chunks).numpy() if recon_chunks else None
+        logvar_np = torch.cat(logvar_chunks).numpy()
 
         adata_conftr.obsm["X_pca_conftr"] = latent_np
         
@@ -724,6 +842,7 @@ METHOD_REGISTRY: Mapping[str, callable] = {
     "combat": run_combat,
     "scanorama": run_scanorama,
     "harmony": run_harmony,
+    "fastmnn": run_fastmnn,
     "conftr": run_conftr
 }
 
@@ -824,6 +943,7 @@ def run_methods(
                 manifest=manifest,
                 manifest_path=manifest_path,
             )
+        _release_gpu_memory()
     return embeddings
 
 
@@ -948,7 +1068,7 @@ def compute_integration_metrics(
     embeddings: Mapping[str, np.ndarray],
     config: IntegrationConfig,
     train_loader: torch.utils.data.DataLoader,
-    val_loader: torch.utils.data.DataLoader,
+    test_indices: Optional[np.ndarray],
     cal_indices: List[int],
     b_array: np.ndarray,
     ct_array: np.ndarray,
@@ -966,7 +1086,8 @@ def compute_integration_metrics(
     labels  = base_adata.obs[config.cell_type_col].astype(str).to_numpy()
 
     train_idx = np.asarray(train_loader.dataset.indices, dtype=int) if train_loader is not None else None
-    val_idx = np.asarray(val_loader.dataset.indices, dtype=int) if val_loader is not None else None
+    # Coverage is evaluated only on the test cells, which CLEAR training never reads.
+    val_idx = np.asarray(test_indices, dtype=int) if test_indices is not None else None
     
     # PRE: representación previa a la integración (para PCR), si procede
     pre_rep = None
@@ -982,22 +1103,21 @@ def compute_integration_metrics(
         row = {"method": method}
 
         if config.metrics_compute_scib:
-            if config.metrics_neighbors_backend == "pynndescent":
-                nn = sm.nearest_neighbors.pynndescent(
-                    X,
-                    n_neighbors=config.metrics_k,
-                    random_state=config.seed,
-                )
-            elif config.metrics_neighbors_backend == "jax":
-                nn = sm.nearest_neighbors.jax_approx_min_k(
-                    X,
-                    n_neighbors=config.metrics_k,
-                )
-            else:
+            def _neighbors(n_neighbors: int):
+                if config.metrics_neighbors_backend == "pynndescent":
+                    return sm.nearest_neighbors.pynndescent(X, n_neighbors=n_neighbors, random_state=config.seed)
+                if config.metrics_neighbors_backend == "jax":
+                    return sm.nearest_neighbors.jax_approx_min_k(X, n_neighbors=n_neighbors)
                 raise ValueError(
                     f"Unknown metrics_neighbors_backend={config.metrics_neighbors_backend!r}; "
                     "expected 'jax' or 'pynndescent'."
                 )
+
+            nn = _neighbors(config.metrics_k)
+            # kBET as scIB defines it: per cell type, then averaged; higher is better. kbet_per_label uses up to 70
+            # neighbours per cell type, so it gets its own graph. sm.kbet returns (acceptance rate, per-cell
+            # statistics, per-cell p-values), and _as_scalar averaged all of them, which is not kBET.
+            nn_kbet = _neighbors(KBET_N_NEIGHBORS)
 
             cluster_scores = sm.nmi_ari_cluster_labels_leiden(
                 nn,
@@ -1010,7 +1130,7 @@ def compute_integration_metrics(
                 {
                     "iLISI": _as_scalar(sm.ilisi_knn(nn, batches_codes)),
                     "cLISI": _as_scalar(sm.clisi_knn(nn, labels_codes)),
-                    "kBET": _as_scalar(sm.kbet(nn, batches_codes)),
+                    "kBET": float(sm.kbet_per_label(nn_kbet, batches_codes, labels_codes)),
                     "ASW_label": _as_scalar(sm.silhouette_label(X, labels, rescale=True)),
                     "ASW_batch": _as_scalar(sm.silhouette_batch(X, labels, batch=batches, rescale=True)),
                     "graph_connectivity": _as_scalar(sm.graph_connectivity(nn, labels_codes)),
@@ -1411,6 +1531,7 @@ def run_single_experiment(
                 batch_size=train_cvae_batch_size_default,
                 calibration_fraction=calibration_fraction_default,
                 val_fraction=build_data_val_fraction_default,
+                test_fraction=EVALUATION_TEST_FRACTION,
             )
 
         metrics_df, coverage_df = compute_integration_metrics(
@@ -1418,13 +1539,14 @@ def run_single_experiment(
             embeddings,
             config,
             train_loader,
-            val_loader,
+            data_preparation.test_indices if config.metrics_compute_logreg else None,
             cal_indices,
             data_preparation.b_tensor.cpu().numpy(),
             data_preparation.ct_tensor.cpu().numpy(),
             data_preparation.ref_to_targets_idx,
         )
         logging.info("Metrics summary:\n%s", metrics_df.round(3).to_string())
+        _release_gpu_memory()
 
     umap_embeddings = None
     umap_figures = None
@@ -1647,6 +1769,29 @@ def print_dry_run_plan(
             print(f"  - {run_name}: seed={seed}, params={experiment_params or '{}'}")
 
 
+def collect_run_problems(
+    manifest: Mapping[str, Any],
+    metrics_tables: Sequence[pd.DataFrame],
+    config: IntegrationConfig,
+) -> List[str]:
+    """Everything that went wrong in an experiment, including failures the run survived."""
+    problems = []
+    for run_name, run_state in manifest.get("runs", {}).items():
+        if run_state.get("status") != "done":
+            problems.append(f"{run_name}: run status is {run_state.get('status')}")
+        for method, method_state in run_state.get("methods", {}).items():
+            if method_state.get("status") != "done":
+                error = str(method_state.get("error", ""))[:200]
+                problems.append(f"{run_name}/{method}: {method_state.get('status')} {error}".rstrip())
+    if config.metrics_compute and config.metrics_compute_logreg:
+        for table in metrics_tables:
+            if "logreg_covgap" not in table.columns:
+                continue
+            for _, row in table[table["logreg_covgap"].isna()].iterrows():
+                problems.append(f"{row.get('run_name', '?')}/{row.get('method', '?')}: logreg_covgap is NaN")
+    return problems
+
+
 def initialize_manifest(config: IntegrationConfig, args: argparse.Namespace, exp_name: str, runtime: Mapping[str, Any]) -> tuple[Dict[str, Any], Path]:
     manifest_path = config.output_dir / "run_manifest.json"
     if args.resume and manifest_path.exists():
@@ -1695,6 +1840,7 @@ def main() -> None:
     else:
         experiment_names = [args.experiment_name]
 
+    any_problems = False
     for exp_name in experiment_names:
         print(f"\nRunning experiment: {exp_name}\n")
 
@@ -1790,7 +1936,15 @@ def main() -> None:
 
         save_repetition_metrics(config, exp_name, all_metrics_tables)
         save_repetition_coverage(config, exp_name, all_coverage_tables)
-        logging.info("All methods completed successfully.\n")
+        problems = collect_run_problems(manifest, all_metrics_tables, config)
+        if problems:
+            any_problems = True
+            logging.error("Experiment %s finished with %d problem(s):\n%s", exp_name, len(problems), "\n".join(problems))
+        else:
+            logging.info("All methods completed successfully.\n")
+
+    if any_problems:
+        sys.exit(1)
 
 
 
